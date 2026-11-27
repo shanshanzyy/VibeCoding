@@ -1,7 +1,7 @@
 name: CI
 
-# 门禁：任何一步失败即整体变红。三条独立跑道互不阻塞（fail-fast 关），
-# 便于一眼看出是「内核」「服务端」还是「桌面壳」坏了。
+# 门禁：任何一步失败即整体变红。五条独立跑道互不阻塞（fail-fast 关），
+# 便于一眼看出是「内核」「服务端」「桌面壳」「依赖守卫」还是「审计词表」坏了。
 on:
   push:
   pull_request:
@@ -17,13 +17,21 @@ concurrency:
 
 jobs:
   # 核心引擎：显式支持 3.10+，所以在两端都跑（见 packages/agent-core/pyproject.toml）。
+  # Windows 只跑 3.13：覆盖路径分隔符 / 原子写 / 进程管理 / 命令白名单这些
+  # 平台敏感分支，同时不让矩阵膨胀到四份。
   agent-core:
-    name: agent-core (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: agent-core (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,6 +43,8 @@ jobs:
       # 顺带证明「不装第三方包也能跑起来」这条承诺没被破坏。
       - name: 跑内核测试
         working-directory: packages/agent-core
+        # 统一走 bash：Windows runner 自带 Git Bash，`/tmp`、grep、tail 才有一致语义。
+        shell: bash
         run: |
           set +e
           python -m pytest tests -q --tb=line > /tmp/pytest.log 2>&1
@@ -50,9 +60,14 @@ jobs:
           exit "$code"
 
   # 治理面：同样零第三方依赖，与内核等价的一条跑道。
+  # 两边都跑：治理面有大量路径 / 临时目录 / 子进程逻辑，Windows 分支不能只靠人肉验证。
   server:
-    name: server (py3.13)
-    runs-on: ubuntu-latest
+    name: server (${{ matrix.os }}, py3.13)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,6 +77,7 @@ jobs:
         run: python -m pip install --upgrade pip pytest
       - name: 跑服务端测试
         working-directory: apps/server
+        shell: bash
         run: |
           set +e
           python -m pytest tests -q --tb=line > /tmp/pytest.log 2>&1
@@ -78,9 +94,14 @@ jobs:
   # 1) npm ci 验证 lockfile 与 package.json 一致（依赖漂移拦截）；
   # 2) 全量语法检查。host UI 是浏览器原生 ESM，`node --check` 需 .mjs 后缀，
   #    故先复制再查（--check 只解析语法，不解析 import 路径）。
+  # Windows 也跑：更新路径白名单与 pending 记账是平台敏感逻辑。
   desktop:
-    name: desktop (node20)
-    runs-on: ubuntu-latest
+    name: desktop (${{ matrix.os }}, node20)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -93,6 +114,7 @@ jobs:
         run: npm ci
       - name: 语法检查（主进程 + preload）
         working-directory: apps/desktop
+        shell: bash
         run: |
           for f in src/*.js; do
             node --check "$f"
@@ -105,6 +127,7 @@ jobs:
         working-directory: apps/desktop
         run: node --test
       - name: 语法检查（host UI，ESM）
+        shell: bash
         run: |
           mkdir -p /tmp/esmcheck
           for f in packages/agent-core/agent_core/host/ui/*.js; do
@@ -112,3 +135,31 @@ jobs:
             cp "$f" "/tmp/esmcheck/$base.mjs"
             node --check "/tmp/esmcheck/$base.mjs"
           done
+
+  # 零依赖守卫（M35-H4）：Python 只允许标准库 + 第一方模块，
+  # apps/desktop 只允许 electron / electron-builder。新增任何第三方
+  # import 或 npm 依赖都会在这里变红，不依赖评审时的自觉。
+  zero-deps:
+    name: zero-deps guard (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 扫描第三方依赖
+        run: python scripts/check_zero_deps.py
+
+  # 审计词表三处同步（M35-H5）：客户端词表 / 服务端 schema / 跨端样本
+  # 必须同时登记，字段名一致。漏一处就会「真机上某类审计永远是空的」
+  # 或「整条上传被拒」，而这两种都很难在单端测试里发现。
+  audit-vocabulary:
+    name: audit vocabulary guard (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 检查词表三处同步
+        run: python scripts/check_audit_vocabulary.py

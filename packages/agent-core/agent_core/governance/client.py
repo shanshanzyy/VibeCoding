@@ -139,6 +139,15 @@ class GovernanceClient:
                     headers={k.lower(): v for k, v in response.headers.items()},
                 )
         except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                # 304 Not Modified 是 If-None-Match 协商的正常结果，不是失败：
+                # 上层 runtime 据此复用缓存策略并刷新时间戳。当作错误抛出会让
+                # 每次策略未变都退化成「治理面暂时不可达」。
+                return ApiResponse(
+                    status=304,
+                    body={},
+                    headers={k.lower(): v for k, v in exc.headers.items()},
+                )
             detail = exc.read().decode("utf-8", "replace")
             parsed = _safe_json(detail)
             error = parsed.get("error") if isinstance(parsed, dict) else None

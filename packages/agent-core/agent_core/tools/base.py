@@ -161,6 +161,9 @@ class ToolContext:
     #（VIBE_MEMORY=0 或直接调 registry 的测试场景），工具会明确报「未启用」。
     # 用 Any 声明避免 tools ↔ memory 的模块级循环导入。
     memory_store: Any | None = None
+    # 项目记忆开关（Qoder 式面板）：False 时 `remember` 拒绝写入
+    #（project / agent 作用域属于工作区边界，关掉即封死该通道）。默认 True。
+    memory_project_enabled: bool = True
     # 子 Agent（M3）：`task` 工具派生只读子 Agent 的落点，返回子 Agent 结论。
     # 与 `plan_sink` 同范式 —— 工具不认识 `Agent` 类型，只调一个回调，
     # 由 `Agent._execute_call` 在真正执行前绑到当前 `ToolCall` 上（见 C4）。

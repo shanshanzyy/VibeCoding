@@ -36,7 +36,7 @@ from ..errors import AgentError, SandboxViolation, ToolError
 from ..sandbox import PathGuard
 from ..tools.base import DEFAULT_IGNORED_DIRS, MAX_SCAN_BYTES, wrap_untrusted
 from ..tools.fs import _FILE_FOOTER, _FILE_HEADER, _is_probably_binary, render_dir_listing
-from ..tools.search import _iter_files
+from ..tools.search import iter_files
 from ..tools.symbols import KIND_TYPE, Symbol, scan_file, supports
 from .images import DEFAULT_MAX_IMAGE_BYTES, load_image
 
@@ -52,6 +52,14 @@ MAX_REF_ITEMS = 50
 # 引用类型。`image`（N / P1-10）与其它三种的**产物形态不同**：它不产出文本块，
 # 而是产出一个 OpenAI 兼容的 image part，随消息 content 的 parts 列表一起发。
 _TYPES = ("file", "folder", "symbol", "image")
+# 扩展引用（M35-E2）：只在 `context_refs_extended` 开启时才被接受。
+# 关闭时它们仍走「不支持的引用类型」分支，错误文案与改造前逐字节一致。
+_EXTENDED_TYPES = ("term", "web", "docs")
+
+#: 终端快照解析器：`(session_id) -> (label, body)`。由宿主注入（只读快照）。
+TermResolver = Callable[[str], "tuple[str, str]"]
+#: 网页抓取器：`(url) -> (label, body)`。由宿主注入（复用既有 SSRF 防护）。
+WebFetcher = Callable[[str], "tuple[str, str]"]
 
 # 远端命名空间前缀（与 `remote/roots.py::PREFIX` 同口径）。这里刻意只写字面量：
 # 引用解析属于核心链路，VIBE_REMOTE 关着时不应该为此 import 整个远端子系统。
@@ -104,7 +112,7 @@ def iter_workspace_files(paths: PathGuard):
     与 `iter_workspace_symbols` 共用同一套口径（跳过忽略目录、二进制与敏感文件），
     保证「候选里能看到」与「引用时能读到」是同一个集合。
     """
-    for path in _iter_files(paths.root_resolved):
+    for path in iter_files(paths.root_resolved):
         try:
             checked = paths.check_read(path)
         except AgentError:
@@ -149,7 +157,7 @@ def iter_workspace_symbols(
     供「@symbol 引用解析」与「/api/refs 候选列表」共用，保证两边看到同一批符号。
     """
     remaining = max(0, int(max_files))
-    for path in _iter_files(paths.root_resolved):
+    for path in iter_files(paths.root_resolved):
         if remaining <= 0:
             return
         if not supports(path.suffix):
@@ -296,6 +304,77 @@ def _render_ref(paths: PathGuard, rtype: str, value: str) -> tuple[str, str]:
     return _render_symbol(paths, value)
 
 
+def _render_term(term_resolver: TermResolver | None, value: str) -> tuple[str, str]:
+    """终端输出快照（M35-E2）：只读、不新开进程、不重跑命令。"""
+    if term_resolver is None:
+        raise ToolError(
+            "终端快照不可用（当前会话没有终端通道，或终端功能未开启）"
+        )
+    label, body = term_resolver(value)
+    return f"终端 {label}", body
+
+
+def _render_web(web_fetcher: WebFetcher | None, value: str) -> tuple[str, str]:
+    """已抓取网页（M35-E2）：只走既有抓取通道（含 SSRF 防护）。"""
+    lowered = value.lower()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        raise ToolError("网页引用必须是 http:// 或 https:// 地址")
+    if web_fetcher is None:
+        raise ToolError("网页抓取未启用（需要先开启联网能力 VIBE_WEB）")
+    label, body = web_fetcher(value)
+    return label, body
+
+
+def _render_docs(
+    paths: PathGuard, value: str, *, max_files: int
+) -> tuple[str, str]:
+    """文档集目录（M35-E2）：递归读文本文件，跳过忽略/隐藏/二进制/超限。"""
+    root = paths.check_read(value or "docs")
+    rel_root = paths.relative(root) or "."
+    if root.is_file():
+        raise ToolError(f"{rel_root} 是文件，引用文档目录请用 @docs <目录>")
+    if not root.is_dir():
+        raise ToolError(f"目录不存在：{rel_root}")
+
+    limit = max(1, int(max_files))
+    parts = [f"[文档目录] {rel_root}（最多 {limit} 个文件）"]
+    count = 0
+    skipped = 0
+    for path in iter_files(root, max_files=limit * 8):
+        try:
+            inner = path.relative_to(root)
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in inner.parts):
+            continue
+        try:
+            checked = paths.check_read(path)
+        except AgentError:
+            skipped += 1
+            continue
+        if _is_probably_binary(checked):
+            skipped += 1
+            continue
+        try:
+            if checked.stat().st_size > MAX_SCAN_BYTES:
+                skipped += 1
+                continue
+            text = checked.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            skipped += 1
+            continue
+        count += 1
+        parts.append(f"--- {paths.relative(checked)}")
+        parts.append(text)
+        if count >= limit:
+            break
+    if count == 0:
+        raise ToolError(f"文档目录 {rel_root} 下没有可读取的文本文件")
+    if skipped:
+        parts.append(f"（已跳过 {skipped} 个二进制 / 敏感 / 超限文件）")
+    return rel_root, "\n".join(parts)
+
+
 # --------------------------------------------------------------------------- 批量
 def resolve_refs(
     paths: PathGuard,
@@ -305,6 +384,10 @@ def resolve_refs(
     allow_images: bool = False,
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     remote_resolver: RemoteResolver | None = None,
+    extended: bool = False,
+    term_resolver: TermResolver | None = None,
+    web_fetcher: WebFetcher | None = None,
+    docs_max_files: int = 200,
 ) -> RefResolution:
     """把引用意图列表解析成上下文正文（与图片 parts）。永不抛异常。
 
@@ -314,10 +397,14 @@ def resolve_refs(
     `remote_resolver`（M11/M12）处理 `@remote/<连接>/<路径>` 形式的引用：
     未注入时（VIBE_REMOTE 关）这类引用**降级为提示**，绝不把它们当本地路径读 ——
     否则最坏情况是把同名的本机文件当成远端内容塞进上下文。
+
+    `extended`（M35-E2）默认 **False**：只有显式开启才接受 term / web / docs；
+    关闭时它们仍按「不支持的引用类型」降级，错误文案与改造前一致。
     """
     result = RefResolution()
     remaining = max(0, int(max_chars))
     seen: set[tuple[str, str]] = set()
+    allowed_types = _TYPES + (_EXTENDED_TYPES if extended else ())
 
     def accept(rtype: str, value: str, label: str, body: str) -> None:
         """按剩余预算收下一条引用（超限截断并置 truncated）。"""
@@ -341,9 +428,9 @@ def resolve_refs(
         if not rtype or not value:
             result.errors.append("引用缺少 type 或 value，已跳过")
             continue
-        if rtype not in _TYPES:
+        if rtype not in allowed_types:
             result.errors.append(
-                f"不支持的引用类型 {rtype!r}（仅 {'/'.join(_TYPES)}），已跳过"
+                f"不支持的引用类型 {rtype!r}（仅 {'/'.join(allowed_types)}），已跳过"
             )
             continue
         key = (rtype, value)
@@ -379,6 +466,37 @@ def resolve_refs(
             result.errors.append(
                 f"引用上下文预算（{max_chars} 字符）已用尽，未展开 {rtype}:{value}"
             )
+            continue
+
+        # 扩展引用（M35-E2）：term / web / docs。远端命名空间只支持 file/folder，
+        # 带 @remote/ 前缀时如实降级（不把远端路径当本地目录读）。
+        if rtype in _EXTENDED_TYPES:
+            if value.startswith(_REMOTE_PREFIX):
+                result.errors.append(
+                    f"{rtype}:{value} 已跳过 —— 远端引用只支持 file / folder"
+                )
+                continue
+            try:
+                if rtype == "term":
+                    label, body = _render_term(term_resolver, value)
+                elif rtype == "web":
+                    label, body = _render_web(web_fetcher, value)
+                else:
+                    label, body = _render_docs(
+                        paths, value, max_files=docs_max_files
+                    )
+            except SandboxViolation as exc:
+                result.errors.append(f"{rtype}:{value} 被拒绝 —— {exc}")
+                continue
+            except AgentError as exc:
+                result.errors.append(f"{rtype}:{value} 解析失败 —— {exc}")
+                continue
+            except Exception as exc:  # noqa: BLE001 —— 单条引用出错不能弄死整条任务
+                result.errors.append(
+                    f"{rtype}:{value} 解析失败 —— {type(exc).__name__}: {exc}"
+                )
+                continue
+            accept(rtype, value, label, body)
             continue
 
         if value.startswith(_REMOTE_PREFIX):
@@ -468,6 +586,10 @@ def build_refs_prompt(
     allow_images: bool = False,
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     remote_resolver: RemoteResolver | None = None,
+    extended: bool = False,
+    term_resolver: TermResolver | None = None,
+    web_fetcher: WebFetcher | None = None,
+    docs_max_files: int = 200,
 ) -> tuple[str, RefResolution]:
     """把用户正文与引用块拼成真正提交给 Agent 的 prompt。
 
@@ -482,6 +604,10 @@ def build_refs_prompt(
         allow_images=allow_images,
         max_image_bytes=max_image_bytes,
         remote_resolver=remote_resolver,
+        extended=extended,
+        term_resolver=term_resolver,
+        web_fetcher=web_fetcher,
+        docs_max_files=docs_max_files,
     )
     block = format_refs_block(resolution)
     if not block:
@@ -495,6 +621,8 @@ __all__ = [
     "SYMBOL_CONTEXT_LINES",
     "RefResolution",
     "ResolvedRef",
+    "TermResolver",
+    "WebFetcher",
     "build_refs_prompt",
     "format_refs_block",
     "iter_workspace_dirs",

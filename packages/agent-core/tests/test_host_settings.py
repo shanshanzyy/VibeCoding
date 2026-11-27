@@ -27,8 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_core.config import Config  # noqa: E402
 from agent_core.host.server import HostServer  # noqa: E402
 from agent_core.host.settings import (  # noqa: E402
+    effective_agent_mode_overrides,
     effective_completion_overrides,
     effective_model_overrides,
+    effective_vision_overrides,
     env_locked_fields,
     load_settings,
     save_settings,
@@ -170,6 +172,25 @@ class SettingsReadWriteTests(unittest.TestCase):
         self.assertEqual(loaded["completion_max_tokens"], 512)
         self.assertEqual(loaded["completion_suffix_chars"], 2048)
 
+    def test_agent_mode_booleans_roundtrip(self) -> None:
+        """M30：多智能体 / 协作开关也按「显式存在」落盘，False 同样要写。"""
+        saved = save_settings(
+            {"multi_agent_enabled": False, "collaboration_enabled": True},
+            self.path,
+        )
+        self.assertFalse(saved["multi_agent_enabled"])
+        self.assertTrue(saved["collaboration_enabled"])
+        loaded = load_settings(self.path)
+        self.assertIs(loaded["multi_agent_enabled"], False)
+        self.assertIs(loaded["collaboration_enabled"], True)
+
+    def test_agent_cli_allowlist_roundtrip(self) -> None:
+        """M34-B：界面传数组，文件里存逗号串，与 Config 的环境变量同形。"""
+        save_settings({"agent_cli_allowed": ["codex", "trae"]}, self.path)
+        self.assertEqual(
+            load_settings(self.path)["agent_cli_allowed"], "codex,trae"
+        )
+
     def test_load_rejects_bad_typed_values_keywise(self) -> None:
         """类型不对 / 负数 / bool 混入整数 → 逐键忽略，不整份作废。"""
         self.path.write_text(
@@ -211,6 +232,16 @@ class EnvLockTests(unittest.TestCase):
                 "web_timeout": False,
                 "web_max_bytes": False,
                 "web_search_max_results": False,
+                "multi_agent_enabled": False,
+                "collaboration_enabled": False,
+                "agent_cli_allowed": False,
+                "distribution_key": False,
+                "distribution_require_signed": False,
+                "memory_auto_write": False,
+                "memory_global_enabled": False,
+                "memory_project_enabled": False,
+                "auto_approve_safe": False,
+                "vision_mode": False,
             },
         )
 
@@ -222,6 +253,12 @@ class EnvLockTests(unittest.TestCase):
         self.assertTrue(locked["fim_enabled"])
         self.assertTrue(locked["completion_prefix_chars"])
         self.assertFalse(locked["completion_max_tokens"])
+
+    def test_env_locked_covers_agent_mode_fields(self) -> None:
+        """M30：两个多智能体开关同样受环境变量锁定（"0" 也算已设置）。"""
+        locked = env_locked_fields({"VIBE_MULTI_AGENT": "0"})
+        self.assertTrue(locked["multi_agent_enabled"])
+        self.assertFalse(locked["collaboration_enabled"])
 
 
 class EffectiveOverridesTests(unittest.TestCase):
@@ -280,6 +317,52 @@ class EffectiveCompletionOverridesTests(unittest.TestCase):
 
     def test_empty_settings_yields_nothing(self) -> None:
         self.assertEqual(effective_completion_overrides({}, {}), {})
+
+
+class EffectiveAgentModeOverridesTests(unittest.TestCase):
+    """M30：多智能体 / 协作开关的优先级推导，纪律与模型字段一致。"""
+
+    def test_env_wins_and_is_not_overridden(self) -> None:
+        result = effective_agent_mode_overrides(
+            env={"VIBE_MULTI_AGENT": "0"},
+            settings={"multi_agent_enabled": True, "collaboration_enabled": True},
+        )
+        self.assertNotIn("multi_agent_enabled", result)  # 让 Config.load 自己读环境变量
+        self.assertTrue(result["collaboration_enabled"])
+
+    def test_settings_used_when_env_absent(self) -> None:
+        result = effective_agent_mode_overrides(
+            env={},
+            settings={"multi_agent_enabled": False, "collaboration_enabled": True},
+        )
+        self.assertIs(result["multi_agent_enabled"], False)
+        self.assertIs(result["collaboration_enabled"], True)
+
+    def test_non_bool_and_empty_ignored(self) -> None:
+        self.assertEqual(
+            effective_agent_mode_overrides({}, {"multi_agent_enabled": "yes"}), {}
+        )
+        self.assertEqual(effective_agent_mode_overrides({}, {}), {})
+
+
+class EffectiveVisionOverridesTests(unittest.TestCase):
+    """图片输入（vision_mode）：默认 off，环境变量恒为最高优先级。"""
+
+    def test_env_wins_and_is_not_overridden(self) -> None:
+        result = effective_vision_overrides(
+            env={"VIBE_VISION": "on"}, settings={"vision_mode": "auto"}
+        )
+        self.assertEqual(result, {})  # 让 Config.load 自己读环境变量
+
+    def test_settings_used_when_env_absent(self) -> None:
+        self.assertEqual(
+            effective_vision_overrides({}, {"vision_mode": "on"}),
+            {"vision_mode": "on"},
+        )
+
+    def test_non_enum_and_empty_ignored(self) -> None:
+        self.assertEqual(effective_vision_overrides({}, {"vision_mode": "yes"}), {})
+        self.assertEqual(effective_vision_overrides({}, {}), {})
 
 
 class SettingsEndpointTests(unittest.TestCase):
@@ -353,6 +436,16 @@ class SettingsEndpointTests(unittest.TestCase):
                 "web_timeout": False,
                 "web_max_bytes": False,
                 "web_search_max_results": False,
+                "multi_agent_enabled": False,
+                "collaboration_enabled": False,
+                "agent_cli_allowed": False,
+                "distribution_key": False,
+                "distribution_require_signed": False,
+                "memory_auto_write": False,
+                "memory_global_enabled": False,
+                "memory_project_enabled": False,
+                "auto_approve_safe": False,
+                "vision_mode": False,
             },
         )
         # 补全参数也随 GET 回传，供面板回填
@@ -362,6 +455,8 @@ class SettingsEndpointTests(unittest.TestCase):
         self.assertIn("completionSuffixChars", data)
         # MCP 开关（L 管理面）也随 GET 回传
         self.assertIn("mcpEnabled", data)
+        # 图片输入（多模态）：默认 off，供设置面板回填
+        self.assertEqual(data["visionMode"], "off")
         # 联网检索九字段（M7）也随 GET 回传，供设置面板回填
         for key in (
             "webEnabled",
@@ -376,6 +471,9 @@ class SettingsEndpointTests(unittest.TestCase):
             "webSearchMaxResults",
         ):
             self.assertIn(key, data)
+        # 多智能体（M30）：两个开关也随 GET 回传，默认关闭
+        self.assertFalse(data["multiAgentEnabled"])
+        self.assertFalse(data["collaborationEnabled"])
 
     def test_post_settings_hot_swaps_and_persists(self) -> None:
         with self._request(
@@ -393,9 +491,123 @@ class SettingsEndpointTests(unittest.TestCase):
         self.assertEqual(stored["model"], "new-model")
         self.assertEqual(stored["base_url"], "http://127.0.0.1:9999/v1")
 
+    def test_post_settings_never_echoes_plaintext_api_key(self) -> None:
+        """POST 响应与 GET 同口径：不回明文密钥，避免它出现在前端日志/调试面板里。"""
+        secret = "sk-very-secret-9876"
+        with self._request(
+            "/api/settings",
+            method="POST",
+            body={"apiKey": secret},
+        ) as response:
+            raw = response.read().decode("utf-8")
+        self.assertNotIn(secret, raw)
+        data = json.loads(raw)
+        self.assertNotIn("api_key", data["settings"])
+        # 密钥确实落盘了，只是不在响应里回显
+        self.assertEqual(load_settings(self.settings_file)["api_key"], secret)
+
     def test_post_settings_empty_body_is_400(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._request("/api/settings", method="POST", body={})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_post_settings_toggles_agent_mode_and_persists(self) -> None:
+        """M30：两个开关随手保存热生效，并写进 settings.json。"""
+        with self._request(
+            "/api/settings",
+            method="POST",
+            body={"multiAgentEnabled": True, "collaborationEnabled": True},
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["session"]["multiAgent"]["enabled"])
+        self.assertTrue(data["session"]["collaboration"]["enabled"])
+        stored = load_settings(self.settings_file)
+        self.assertIs(stored["multi_agent_enabled"], True)
+        self.assertIs(stored["collaboration_enabled"], True)
+
+        with self._request("/api/settings") as response:
+            info = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(info["multiAgentEnabled"])
+        self.assertTrue(info["collaborationEnabled"])
+
+        # 关掉后 session 视图里两个字段整体消失（入口随之下线）
+        with self._request(
+            "/api/settings",
+            method="POST",
+            body={"multiAgentEnabled": False, "collaborationEnabled": False},
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertNotIn("multiAgent", data["session"])
+        self.assertNotIn("collaboration", data["session"])
+        stored = load_settings(self.settings_file)
+        self.assertIs(stored["multi_agent_enabled"], False)
+        self.assertIs(stored["collaboration_enabled"], False)
+
+    def test_post_settings_rejects_non_bool_agent_mode(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request(
+                "/api/settings", method="POST", body={"multiAgentEnabled": "yes"}
+            )
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_post_settings_persists_vision_mode(self) -> None:
+        """图片输入：显式保存后热生效并落盘，GET 能回填。"""
+        with self._request(
+            "/api/settings", method="POST", body={"visionMode": "on"}
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["session"]["config"]["visionMode"], "on")
+        self.assertEqual(load_settings(self.settings_file)["vision_mode"], "on")
+
+        with self._request("/api/settings") as response:
+            info = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(info["visionMode"], "on")
+
+    def test_post_settings_rejects_bad_vision_mode(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request(
+                "/api/settings", method="POST", body={"visionMode": "sometimes"}
+            )
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_post_settings_vision_mode_env_locked(self) -> None:
+        """VIBE_VISION 已设时，界面改不了视觉开关（400）。"""
+        saved = os.environ.get("VIBE_VISION")
+        os.environ["VIBE_VISION"] = "off"
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._request(
+                    "/api/settings", method="POST", body={"visionMode": "on"}
+                )
+            self.assertEqual(ctx.exception.code, 400)
+        finally:
+            if saved is None:
+                os.environ.pop("VIBE_VISION", None)
+            else:
+                os.environ["VIBE_VISION"] = saved
+
+    def test_post_settings_persists_agent_cli_allowlist(self) -> None:
+        """M34-B：白名单既接受数组也接受逗号串，落盘后 GET 能回填。"""
+        with self._request(
+            "/api/settings",
+            method="POST",
+            body={"agentCliAllowed": ["codex", "trae"]},
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(
+            load_settings(self.settings_file)["agent_cli_allowed"], "codex,trae"
+        )
+        with self._request("/api/settings") as response:
+            info = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(info["agentCliAllowed"], "codex,trae")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request(
+                "/api/settings", method="POST", body={"agentCliAllowed": "codex;rm"}
+            )
         self.assertEqual(ctx.exception.code, 400)
 
     # ------------------------------------------------- 治理面接管与模型保存

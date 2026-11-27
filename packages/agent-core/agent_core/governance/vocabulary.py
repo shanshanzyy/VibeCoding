@@ -251,13 +251,15 @@ _RULES: dict[str, Rule] = {
         upload="approval.denied_by_policy",
         fields={"tool": ("tool", "str"), "reason": ("reason", "str")},
     ),
-    "approval.no_ui": Rule(
-        upload="approval.no_ui",
-        fields={"tool": ("tool", "str"), "decision": ("decision", "str")},
-    ),
     "approval.timeout": Rule(
         upload="approval.timeout",
         fields={"tool": ("tool", "str"), "timeout_s": ("timeout_s", "int")},
+    ),
+    "approval.interrupted": Rule(
+        upload="approval.interrupted",
+        fields={"tool": ("tool", "str"), "decision": ("decision", "str")},
+        note="用户已请求中断时到达的审批，fail-safe 直接拒绝；"
+        "记下原因后，事后不必再靠排除法反推为什么被拒",
     ),
     # 草稿预览（P1-2）：审批期内「看一眼改动后长什么样」，正文**不落盘**。
     # 要留痕的是「谁在什么时候打开过一份未落盘的草稿」，不是草稿里写了什么
@@ -466,6 +468,30 @@ _RULES: dict[str, Rule] = {
             "checkpoint_id": ("checkpoint_id", "str"),
         },
         note="放弃了几个文件的改动；checkpoint_id 指向可回滚找回的检查点",
+    ),
+    # 冲突解决（M21）：只处理冲突文件，服务端重解析工作区标记后逐块重组。
+    # 只记块数、取舍计数与检查点；文件正文与冲突内容一个字符都不进审计（ADR-050）。
+    "git.conflict.resolve": Rule(
+        upload="git.conflict.resolve",
+        fields={
+            "path_digest": ("path_digest", "digest"),
+            "blocks": ("blocks", "int"),
+            "ours": ("ours", "int"),
+            "theirs": ("theirs", "int"),
+            "both": ("both", "int"),
+            "checkpoint_id": ("checkpoint_id", "str"),
+            "ok": ("ok", "bool"),
+        },
+        note="按块解决了几处冲突；路径只留指纹，交错的 ours/theirs/both 只记计数",
+    ),
+    "git.conflict.stage": Rule(
+        upload="git.conflict.stage",
+        fields={
+            "path_digest": ("path_digest", "digest"),
+            "markers": ("markers", "int"),
+            "ok": ("ok", "bool"),
+        },
+        note="手动解决后标记已解决；有残留标记时 ok=false 且记下数量",
     ),
     "rollback.truncate": Rule(
         upload="rollback.truncate",
@@ -743,6 +769,28 @@ _RULES: dict[str, Rule] = {
         note="逐 hunk 接受的结果：applied/total 直接回答「模型提了几块、人接受了几块」。"
         "strategy 恒为 hunk-subset（ADR-004 的受控例外，边界见 ADR-011）",
     ),
+    "edit.completion.preview": Rule(
+        upload="edit.completion.preview",
+        fields={
+            "path": ("path", "path"),
+            "line": ("line", "int"),
+            "char": ("char", "int"),
+            "edits": ("edits", "int"),
+            "files": ("files", "int"),
+        },
+        note="补全附带编辑（M35-E1）的**只算不落盘**预览：记定位与编辑条数，"
+        "不记 newText 正文",
+    ),
+    "edit.completion.apply": Rule(
+        upload="edit.completion.apply",
+        fields={
+            "files": ("files", "int"),
+            "added": ("added", "int"),
+            "removed": ("removed", "int"),
+            "ok": ("ok", "bool"),
+        },
+        note="补全附带编辑经显式预览后的一次性应用（M35-E1）：只记文件数与增删行",
+    ),
     "edit.save": Rule(
         upload="edit.save",
         fields={
@@ -753,6 +801,22 @@ _RULES: dict[str, Rule] = {
             "chars": ("chars", "int"),
         },
         drop={"content": "保存的正文就是源码，按 ADR-006 只上传长度与增删行数"},
+    ),
+    # 资源管理器的新建 / 删除（用户本人动作，ADR-011）：
+    # 只记相对路径、类型与是否递归，不上传被删文件的正文（ADR-006）。
+    "fs.create": Rule(
+        upload="fs.create",
+        fields={"path": ("path", "path"), "kind": ("kind", "str")},
+        note="资源管理器新建文件 / 文件夹：只记相对路径与类型",
+    ),
+    "fs.delete": Rule(
+        upload="fs.delete",
+        fields={
+            "path": ("path", "path"),
+            "kind": ("kind", "str"),
+            "recursive": ("recursive", "bool"),
+        },
+        note="资源管理器删除：只记路径、类型与是否递归",
     ),
     # 多文件原子事务（P1-8）：一次把多个文件「同生共死」地落盘。
     # 只上传计数与结果标志 —— 各文件的 diff 正文只进审批预览，不进审计（ADR-006）。
@@ -811,6 +875,68 @@ _RULES: dict[str, Rule] = {
         },
         note="逐文件落盘的结果。重命名是**用户本人的动作**，不走审批浮层，"
         "但落盘前收检查点、记审计；strategy 恒为 lsp-rename",
+    ),
+    "lsp.action.preview": Rule(
+        upload="lsp.action.preview",
+        fields={
+            "path": ("path", "path"),
+            "line": ("line", "int"),
+            "char": ("char", "int"),
+            "files": ("files", "int"),
+            "edits": ("edits", "int"),
+            "action_digest": ("action_digest", "digest"),
+            "action_chars": ("action_chars", "int"),
+        },
+        note="**只算不落盘**的代码操作预览：选了哪条修复、会改几个文件。"
+        "操作标题来自语言服务器（外部文本），本地只留指纹与长度",
+    ),
+    # 诊断与自愈（M20）：三条都是**用户本人**在界面里触发的本机动作。
+    # 诊断包含配置与日志尾，审计只记「导出了多少段/多少字符」「自检几项过」
+    # 「修了几项」，不记任何正文、路径原文或检查结果详情（ADR-006）。
+    "diagnostics.export": Rule(
+        upload="diagnostics.export",
+        fields={
+            "sections": ("sections", "int"),
+            "chars": ("chars", "int"),
+            "audit_entries": ("audit_entries", "int"),
+            "log_lines": ("log_lines", "int"),
+        },
+        note="导出一次脱敏诊断包。包只在本机生成，是否外发由用户决定；"
+        "这里只记段的个数与体积，不记内容",
+    ),
+    "diagnostics.selfcheck": Rule(
+        upload="diagnostics.selfcheck",
+        fields={
+            "checks": ("checks", "int"),
+            "passed": ("passed", "int"),
+            "warned": ("warned", "int"),
+            "failed": ("failed", "int"),
+            "ms": ("ms", "int"),
+        },
+        note="跑一次启动自检。只记项数与成败分布，检查结果正文"
+        "（地址、报错、服务器路径）不出机",
+    ),
+    "diagnostics.repair": Rule(
+        upload="diagnostics.repair",
+        fields={
+            "actions": ("actions", "int"),
+            "ok": ("ok", "int"),
+            "failed": ("failed", "int"),
+            "ms": ("ms", "int"),
+        },
+        note="执行一次白名单修复。只记动作条数与成败，动作详情不出机",
+    ),
+    "lsp.action.apply": Rule(
+        upload="lsp.action.apply",
+        fields={
+            "path": ("path", "path"),
+            "edits": ("edits", "int"),
+            "added": ("added", "int"),
+            "removed": ("removed", "int"),
+            "strategy": ("strategy", "str"),
+        },
+        note="逐文件落盘的代码操作结果。只应用 `edit`，**绝不执行服务端 command**；"
+        "strategy 恒为 lsp-code-action",
     ),
     # ---------------------------------------------------------------- MCP 客户端（L）
     # 外部 MCP server 是别人的进程（ADR-015）。这里回答两件事：
@@ -954,6 +1080,18 @@ _RULES: dict[str, Rule] = {
         note="上传一张图片作为多模态输入。只记字节数 / 扩展名 / 内容指纹，"
         "**图片正文不出本机**（仅随请求发往用户配置的模型端点）",
     ),
+    # 普通附件上传：用户本人选的文件。**只记元数据**（ADR-006）：
+    # 字节数、扩展名、内容摘要；附件正文只落本机 .vibe/uploads/，不出本机。
+    "file.upload": Rule(
+        upload="file.upload",
+        fields={
+            "bytes": ("bytes", "int"),
+            "ext": ("ext", "str"),
+            "digest": ("digest", "digest"),
+        },
+        note="上传一个普通文件作为对话附件。只记字节数 / 扩展名 / 内容指纹，"
+        "**附件正文不出本机**",
+    ),
     # 网页自检（O/P1-11）：把一张屏幕截图与基线比对（或设为基线）。**只记摘要与比率**
     # （ADR-006）：URL 只上传指纹、差异只上传千分比整数；**截图内容一个字节都不上传**。
     "visual.check": Rule(
@@ -987,6 +1125,27 @@ _RULES: dict[str, Rule] = {
             "甚至一整个 -c 脚本。上传指纹与长度足以回答"
             "「两台机器跑的是不是同一条命令」"
         },
+    ),
+    # 远端执行（M35-A5）：run_command / 自动验证 / 测试闭环在远端工作区执行时的
+    # 统一事件。命令原文只留本机（同 tool.run_command 的理由），输出正文也不出机，
+    # 只上传长度 —— 远端输出与本地一样可能引述源码、凭据或内网地址。
+    "remote.exec": Rule(
+        upload="remote.exec",
+        fields={
+            "argv_digest": ("command", "digest"),
+            "executable": ("executable", "str"),
+            "exit": ("exit_code", "int"),
+            "elapsed_ms": ("elapsed_ms", "int"),
+            "output_chars": ("output_chars", "int"),
+        },
+        drop={
+            "command": "远端命令行原文只留本机（同 tool.run_command）",
+            "stdout": "远端输出正文只留本机（ADR-006），只上传字符数",
+            "stderr": "远端报错正文只留本机（ADR-006），只上传字符数",
+        },
+        note="远端执行的元数据：命令指纹、可执行名、退出码、耗时与输出长度。"
+        "「这条命令到底在哪台机器上跑的」由会话的远端工作区归属回答，"
+        "事件本身不带连接名，避免把设备清单随审计上传",
     ),
     # ---------------------------------------------------------------- 自动验证
     "verify.run": Rule(
@@ -1110,6 +1269,13 @@ _RULES: dict[str, Rule] = {
         },
         note="用户停止讨论的元数据：讨论 id 与停在第几轮",
     ),
+    # 外部发言后端（M34-B）：只记条目数。命令名、参数、超时都属于本机执行面，
+    # 不上传（ADR-006）。
+    "multiagent.backend.save": Rule(
+        upload="multiagent.backend.save",
+        fields={"count": ("count", "int")},
+        note="连接清单保存的元数据：只记条目数；命令与参数只留本机",
+    ),
     # 通用协作执行（M15）：项目/任务状态迁移的元数据。只记归属 id 与状态枚举，
     # 目标描述、子任务说明、产出正文一个字符都不出机（ADR-006）。
     "collaboration.state": Rule(
@@ -1120,6 +1286,43 @@ _RULES: dict[str, Rule] = {
             "state": ("state", "str"),
         },
         note="协作项目/任务一次状态迁移：项目 id、任务 id（项目级为空）与状态枚举",
+    ),
+    # 成果落盘 / 撤回（M33-A + P1）：只记归属、状态枚举、策略、文件数与验证结论。
+    # 目标路径、文件内容与失败原因文本都可能带工作区路径，只留本机（ADR-006）。
+    "collaboration.apply": Rule(
+        upload="collaboration.apply",
+        fields={
+            "project_id": ("project_id", "str"),
+            "record_id": ("record_id", "str"),
+            "strategy": ("strategy", "str"),
+            "status": ("status", "str"),
+            "applied": ("applied", "int"),
+            "skipped": ("skipped", "int"),
+            "verify_status": ("verify_status", "str"),
+            "verify_exit": ("verify_exit", "int"),
+        },
+        note="成果应用到工作区：项目/记录归属、状态与策略枚举、文件数、验证结论；"
+        "目标路径与内容只留本机",
+    ),
+    "collaboration.rollback": Rule(
+        upload="collaboration.rollback",
+        fields={
+            "project_id": ("project_id", "str"),
+            "record_id": ("record_id", "str"),
+            "status": ("status", "str"),
+            "files": ("files", "int"),
+        },
+        note="撤回一次应用：项目/记录归属、状态枚举与文件数；文件内容只留本机",
+    ),
+    # 应用记录保留期清理（M35-H1）：只记条数与保留期，**路径与内容一律不记**。
+    "collaboration.cleanup": Rule(
+        upload="collaboration.cleanup",
+        fields={
+            "records": ("records", "int"),
+            "skipped": ("skipped", "int"),
+            "retention_days": ("retention_days", "int"),
+        },
+        note="清理过期的协作应用记录与备份：只记删除条数、跳过条数与保留期天数",
     ),
     # ---------------------------------------------------------------- 上下文裁剪
     "context.compact": Rule(
@@ -1186,6 +1389,40 @@ _RULES: dict[str, Rule] = {
         note="写入一条记忆的**动作**。只传来源、长度与指纹 —— "
         "记忆正文必然引述用户偏好与项目事实，属于正文类，只留本机",
     ),
+    "preview.resolve": Rule(
+        upload="preview.resolve",
+        fields={
+            "path": ("path", "path"),
+            "method": ("method", "str"),
+            "ok": ("ok", "bool"),
+            "line": ("line", "int"),
+        },
+        note="预览反推源码（M35-E3）的结果：method 区分 data-source / id-match / none，"
+        "失败时 line=0，绝不记 DOM 正文",
+    ),
+    "memory.update": Rule(
+        upload="memory.update",
+        fields={
+            "id": ("id", "int"),
+            "scope": ("scope", "str"),
+            "chars": ("chars", "int"),
+            "digest": ("digest", "digest"),
+        },
+        note="用户本人编辑一条记忆（M35-E4）：正文只留本机，只记长度与指纹",
+    ),
+    "memory.delete": Rule(
+        upload="memory.delete",
+        fields={
+            "id": ("id", "int"),
+            "removed": ("removed", "bool"),
+        },
+        note="用户本人删除一条记忆（M35-E4）：只记 id 与是否真的删掉",
+    ),
+    "memory.settings": Rule(
+        upload="memory.settings",
+        fields={"auto_write": ("auto_write", "bool")},
+        note="记忆自动写入开关（M35-E4）：只记布尔值",
+    ),
     "memory.inject": Rule(
         upload="memory.inject",
         fields={
@@ -1194,6 +1431,35 @@ _RULES: dict[str, Rule] = {
         },
         note="每轮任务注入记忆段的条数与总字符数。**注入的正文不上传**——"
         "它会被拼进系统提示，本质与用户消息同级的自由文本",
+    ),
+    "refs.web": Rule(
+        upload="refs.web",
+        fields={
+            "host": ("host", "digest"),
+            "bytes": ("bytes", "int"),
+            "ok": ("ok", "bool"),
+            "reason": ("reason", "str"),
+        },
+        note="上下文里的网页引用（M35-E2）：只记 host 指纹、字节数与成败原因，"
+        "URL 原文与正文一律不出机",
+    ),
+    "connector.notify": Rule(
+        upload="connector.notify",
+        fields={
+            "kind": ("kind", "str"),
+            "ok": ("ok", "bool"),
+            "reason": ("reason", "str"),
+            "chars": ("chars", "int"),
+            "host": ("host", "digest"),
+        },
+        note="办公生态连接器外发通知（M35-F）：只记类型、成败原因、字符数与"
+        "webhook 主机指纹；代码正文、diff、prompt 与 URL 原文一律不出机",
+    ),
+    "approval.mode": Rule(
+        upload="approval.mode",
+        fields={"auto": ("auto", "bool")},
+        note="用户本人切换审批模式（Composer V2）：只记 SAFE 级是否自动放行；"
+        "高危动作始终人工确认（ADR-008）",
     ),
     # Skill / 斜杠命令（M9-A）：`run_skill` 展开一个工作流的动作。
     # 只记 name / 字符数 / 来源路径（相对工作区）；Skill **正文**是用户放置的
@@ -1322,6 +1588,93 @@ _RULES: dict[str, Rule] = {
         fields={"reason": ("reason", "str")},
         note="壳侧拒绝执行 staging 路径（形态校验失败等）。记录被拒原因，"
         "这是「本机拒绝了安装」的证据",
+    ),
+    # 调试器（M17 / ADR-044）：一次调试会话的启停动作。
+    # 只记会话归属、适配器名、动作/原因枚举与耗时；**变量值、源码正文、
+    # 调试输出正文**一个字符都不出机（ADR-006）。调试是用户本人动作（ADR-011），
+    # 不进审批漏斗，但必须留痕「谁开了调试、为什么停」。
+    "debug.session": Rule(
+        upload="debug.session",
+        fields={
+            "session_id": ("session_id", "str"),
+            "adapter": ("adapter", "str"),
+            "action": ("action", "str"),
+            "reason": ("reason", "str"),
+            "ms": ("ms", "int"),
+        },
+        note="调试会话 launch/attach/stop 的元数据。变量值与调试输出正文只留本机",
+    ),
+    # 扩展目录（M17 / ADR-045）：安装 / 移除 / 启停一次扩展。
+    # 只记扩展 id、动作枚举、来源枚举、指纹与启用位；扩展**声明的命令与参数**
+    # 只落本机 mcp.json，不出机（ADR-006）。
+    # 本地字段叫 source，上传前改名 origin：`source` 在服务端 DENIED_KEYS 里
+    #（它是「源代码正文」的同义词），照原样传会被整条拒掉。
+    "extension.change": Rule(
+        upload="extension.change",
+        fields={
+            "id": ("id", "str"),
+            "action": ("action", "str"),
+            "origin": ("source", "str"),
+            "fingerprint": ("fingerprint", "digest"),
+            "enabled": ("enabled", "bool"),
+        },
+        note="扩展目录一次变更的元数据：id、动作（install/remove/toggle）、"
+        "来源（catalog/local）、清单指纹与启用位。命令与参数正文不出机",
+    ),
+    # 本地分发（M35-C）：一次导出 / 导入。
+    # 只记包类型、条目数、包指纹、签名位、结果、来源与短原因码；包内文件名、
+    # 本地路径、包正文一律不出机（ADR-006）。
+    "distribution.export": Rule(
+        upload="distribution.export",
+        fields={
+            "kind": ("kind", "str"),
+            "count": ("count", "int"),
+            "fingerprint": ("fingerprint", "digest"),
+            "signed": ("signed", "bool"),
+            "ok": ("ok", "bool"),
+            "origin": ("origin", "str"),
+        },
+        note="本地分发一次导出：包类型、条目数、包指纹、签名位、结果与来源枚举",
+    ),
+    "distribution.import": Rule(
+        upload="distribution.import",
+        fields={
+            "kind": ("kind", "str"),
+            "count": ("count", "int"),
+            "fingerprint": ("fingerprint", "digest"),
+            "signed": ("signed", "bool"),
+            "ok": ("ok", "bool"),
+            "origin": ("origin", "str"),
+            "reason": ("reason", "str"),
+        },
+        note="本地分发一次导入：包类型、条目数、包指纹、签名位、结果与失败短原因码",
+    ),
+    # Spec 驱动开发（M35-D）：一次落盘 / 一次验证报告。
+    # 只记 slug、正文指纹、条目数、结果与三态计数；规格正文、验收文案、
+    # 文件路径与命令原文一律不出机（ADR-006）。
+    "spec.write": Rule(
+        upload="spec.write",
+        fields={
+            "slug": ("slug", "str"),
+            "digest": ("digest", "digest"),
+            "items": ("items", "int"),
+            "overwrite": ("overwrite", "bool"),
+            "ok": ("ok", "bool"),
+        },
+        note="Spec 落盘一次：slug、正文指纹、验收条数、是否改写与结果",
+    ),
+    "spec.verify": Rule(
+        upload="spec.verify",
+        fields={
+            "slug": ("slug", "str"),
+            "digest": ("digest", "digest"),
+            "status": ("status", "str"),
+            "passed": ("passed", "int"),
+            "failed": ("failed", "int"),
+            "skipped": ("skipped", "int"),
+            "evidence_count": ("evidence_count", "int"),
+        },
+        note="Spec 验证报告一次：slug、指纹、命令状态与三态计数",
     ),
 }
 

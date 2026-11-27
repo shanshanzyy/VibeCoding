@@ -590,17 +590,15 @@ python -m unittest discover -s tests -t .
     假 Vault HTTP 服务，把 KV v2 路径 / 字段取值 / LIST 降级逐条钉死后解除本条标记；
   - `doctor` 对密钥托管的缺失配置会 `FAIL` 并把**修复动作**一并打出来
     （例：文件不存在 → 提示创建它并 `chmod 600`，或改用 `SECRETS_PROVIDER=env`）。
-- **部署形态定档：不落 `infra/docker-compose.yml`。** 当前规模（一台机器、几十人）
-  「拷目录 + 手配环境变量」已够；起 Postgres + Redis + Vault 会把「拷一个目录就能跑」
-  变成「先起两个中间件」，正是 ADR-009 要避免的。**切换条件**：需要多实例共享
-  配额/限流状态，或需要滑动窗口限流时，见 `docs/M4-OPS-PLAN.md` §5
-  （届时再落 compose / K8s 清单，`infra/k8s/` 同样是「只出设计、未落盘」）。
-  > Q 阶段（P2-16）已复核并**维持本条定档**（决策「Q-默认」）：本轮只补前端登录页
-  > （`/login`），compose 仍未落盘，属**有意为之**；触发条件同上，一旦需要多实例
-  > 共享状态即落 `infra/docker-compose.yml`（单机形态：治理服务端 + 可选中间件）。
-  > **M4+ 复核（2026-10-09）**：多实例的**代码前置条件已落地**（见上「存储」与 ADR-026），
-  > 但 compose / K8s 清单**仍未落盘**（沿用定档）—— 本轮只把「三条硬门槛」做成可运行，
-  > 真上编排再落盘。
+- **部署形态：compose 不落盘，K8s 高可用清单已落盘（M35-H3）。** 单机形态仍是
+  「拷目录 + 手配环境变量」—— 起 Postgres + Redis + Vault 会把「拷一个目录就能跑」
+  变成「先起两个中间件」，正是 ADR-009 要避免的。**需要多实例共享配额/限流状态时**，
+  直接用 `infra/k8s/` 的清单（Deployment / Service / Ingress / PDB / NetworkPolicy，
+  步骤见 `infra/k8s/README.md`）；它按「三条硬门槛」编写：共享 PG、统一
+  `JWT_SECRET`、Ingress 终止 TLS，缺一即拒绝启动。**`infra/docker-compose.yml`
+  仍未落盘**，属有意为之。
+  > Q 阶段（P2-16）曾复核并**维持 compose 定档**（决策「Q-默认」）：本轮只补前端
+  > 登录页（`/login`）。M35-H3 只补 K8s 清单，compose 仍不落盘 —— 单机形态不需要它。
 - **OIDC 协议层已被测住，但没对过真实 IdP。** `tests/test_oidc.py` 用标准库起假 IdP，
   把 PKCE、state 一次性、nonce、RS256 验签、claim 语义逐条钉死；
   仍未验证的是**真实 IdP 的个性**（发现文档字段差异、时钟偏差、是否支持 S256、

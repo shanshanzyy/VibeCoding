@@ -108,6 +108,76 @@ function clearPending(file, deps = {}) {
   }
 }
 
+/* ------------------------------------------------- 上一版安装包留存（M16 P4）
+ * 更新失败时唯一能真正「退回去」的东西，是上一版的安装包 —— 而 staging 目录里
+ * 通常还留着它（内核按 `VibeAgent-Setup-<版本>.exe` 落盘，不主动清理）。
+ *
+ * 所以安装前把「除本次目标之外」的安装包移到 `previous/`：成功时它只是多占一点盘，
+ * 失败时用户才有得退。壳在这里只做搬文件，不判断版本新旧、不验签（那是内核的事）。
+ */
+function retainPreviousInstaller(stagingPath, previousDir, deps = {}) {
+  const io = (deps && deps.fs) || fs;
+  const full = String(stagingPath || '');
+  const target = path.basename(full);
+  if (!previousDir || !STAGING_NAME_RE.test(target)) return [];
+  const source = path.dirname(full);
+  let entries = [];
+  try {
+    entries = io.readdirSync(source);
+  } catch {
+    return [];
+  }
+  try {
+    io.mkdirSync(previousDir, { recursive: true });
+  } catch {
+    return [];
+  }
+  const kept = [];
+  for (const name of entries) {
+    if (name === target || !STAGING_NAME_RE.test(name)) continue;
+    const from = path.join(source, name);
+    const to = path.join(previousDir, name);
+    try {
+      io.renameSync(from, to); // 同盘直接改名，跨盘失败再退到「复制 + 删源」
+    } catch {
+      try {
+        io.copyFileSync(from, to);
+        io.unlinkSync(from);
+      } catch {
+        continue; // 单个包搬不动不影响本次安装
+      }
+    }
+    kept.push(to);
+  }
+  return kept;
+}
+
+/** 在 previous/ 里找版本号最大的安装包（回退用）。没有就回空串。 */
+function findPreviousInstaller(previousDir, deps = {}) {
+  const io = (deps && deps.fs) || fs;
+  if (!previousDir) return '';
+  let entries = [];
+  try {
+    entries = io.readdirSync(previousDir);
+  } catch {
+    return '';
+  }
+  const candidates = [];
+  for (const name of entries) {
+    if (!STAGING_NAME_RE.test(name)) continue;
+    const full = path.join(previousDir, name);
+    try {
+      if (!io.statSync(full).isFile()) continue;
+    } catch {
+      continue;
+    }
+    candidates.push({ full, version: stagingVersion(name) });
+  }
+  if (!candidates.length) return '';
+  candidates.sort((a, b) => a.version.localeCompare(b.version, undefined, { numeric: true }));
+  return candidates[candidates.length - 1].full;
+}
+
 /* ----------------------------------------------------------- 执行器 */
 /**
  * 一次「应用更新」的完整动作序列（§4 ④，**顺序敏感**）：
@@ -125,6 +195,7 @@ function applyStaging(options = {}) {
   const {
     stagingPath,
     pendingFile,
+    previousDir = '',
     fromVersion = '',
     toVersion = '',
     fs: io = fs,
@@ -141,6 +212,8 @@ function applyStaging(options = {}) {
   }
 
   const target = String(toVersion || stagingVersion(stagingPath) || '');
+  // 先留存上一版安装包：装完这次就再也拿不到它了（失败时要靠它退回去）。
+  if (previousDir) retainPreviousInstaller(stagingPath, previousDir, { fs: io });
   writePending(
     pendingFile,
     { fromVersion: String(fromVersion || ''), toVersion: target, stagingPath: String(stagingPath) },
@@ -177,5 +250,7 @@ module.exports = {
   readPending,
   writePending,
   clearPending,
+  retainPreviousInstaller,
+  findPreviousInstaller,
   applyStaging,
 };

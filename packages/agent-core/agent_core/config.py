@@ -62,12 +62,48 @@ def _env_float(name: str, default: float) -> float:
 _LSP_MODES = ("auto", "on", "off")
 # prompt caching（P2-17）同样是三态。
 _CACHE_MODES = ("auto", "on", "off")
+# 裁剪摘要三态（B2）：off = 只删不摘要；auto = 摘要失败退回纯删除；
+# always = 摘要失败则不裁剪。旧布尔值仍兼容（0→off、1→auto）。
+_COMPACT_MODES = ("off", "auto", "always")
+_COMPACT_LEGACY = {
+    "0": "off",
+    "false": "off",
+    "no": "off",
+    "1": "auto",
+    "true": "auto",
+    "yes": "auto",
+}
+
+
+def normalize_compact_mode(value: object) -> str:
+    """把配置值 / 环境变量 / 旧布尔归一为 off/auto/always。
+
+    旧部署里 `compact_on_trim` 是布尔：`True` 当年等价于「开启摘要」，
+    因此归一到 `auto`（失败仍裁剪，保持旧行为）；`False` 归一到 `off`。
+    """
+    if isinstance(value, bool):
+        return "auto" if value else "off"
+    if isinstance(value, int):
+        return "auto" if value else "off"
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "auto"
+    if raw in _COMPACT_MODES:
+        return raw
+    if raw in _COMPACT_LEGACY:
+        return _COMPACT_LEGACY[raw]
+    raise ConfigError(
+        f"compact_on_trim 需要 {'/'.join(_COMPACT_MODES)} 之一，实际收到: {raw!r}"
+    )
+
+
 # 多模态输入（N / P1-10）同样是三态：off 不接受图片、auto 探测上游是否支持、
 # on 强制发送并把报错如实回传。
 _VISION_MODES = ("auto", "on", "off")
-# 联网检索上游（M7）两形态：gateway = 经治理面网关中转（客户端零密钥）；
-# searxng = 直连 SearXNG JSON 端点（内网自部署/公共实例）。
-_WEB_SEARCH_PROVIDERS = ("gateway", "searxng")
+# 联网检索上游（M7）三形态：gateway = 经治理面网关中转（客户端零密钥）；
+# searxng = 直连 SearXNG JSON 端点（内网自部署/公共实例）；
+# bing = 抓取 Bing 网页结果页（免 API Key，验证码/结构变化时可能失效）。
+_WEB_SEARCH_PROVIDERS = ("gateway", "searxng", "bing")
 # 客户端更新渠道（M9）：stable/beta/canary。服务端按渠道选最新未撤销版本。
 _UPDATE_CHANNELS = ("stable", "beta", "canary")
 
@@ -129,21 +165,31 @@ class Config:
     # （max_context_chars），保持向后兼容。单位是 token 而非字符 ——
     # 中文一个字约 1 token、英文约 1/4，字符数同量级下 token 量可差 4 倍。
     context_budget_tokens: int = 0
+    # 模型上下文窗口（token）。>0 且未显式配 `context_budget_tokens` 时，
+    # 预算按「窗口 × context_budget_ratio」推导 —— 换模型只改这一个数。
+    # 0 = 未知，仍沿用字符口径（向后兼容）。
+    context_window_tokens: int = 0
+    # 窗口预算占比：给输出与系统提示留余量。使用处夹紧到 [0.1, 0.95]。
+    context_budget_ratio: float = 0.55
     # prompt caching：auto = 探测一次（上游拒收未知字段即永久回退不注入）；
     # on = 恒注入稳定前缀键；off = 不注入。三态枚举，非法值启动前报错。
     prompt_cache: str = "auto"
 
-    # --- 上下文裁剪升级（C4）---
-    # 开启后，裁剪前先把待删的那段历史交给当前模型压成一段摘要，
-    # 而不是直接丢弃。默认**关**：摘要会给每次裁剪多一轮模型调用
-    #（有成本、可能失败），而 C1/C3 已经把上下文质量做上去了。
-    compact_on_trim: bool = False
+    # --- 上下文裁剪升级（C4 / B2）---
+    # 裁剪前先把待删的那段历史交给当前模型压成一段摘要，而不是直接丢弃。
+    # 三态：off = 不摘要；auto = 摘要失败退回纯删除（默认）；
+    # always = 摘要失败则不裁剪（严格模式，宁可爆上下文也不丢信息）。
+    compact_on_trim: str = "auto"
 
     # --- 安全开关（注意：高危审批不受这里控制，见 ADR-008）---
     allow_write: bool = True
     allow_shell: bool = True
     allow_network_commands: bool = False
     allow_sensitive_read: bool = False
+    # 兼容开关（M35-H2）：默认**拒绝** `?token=` 查询参数，令牌只认
+    # `X-Vibe-Token` 请求头（SSE 走一次性 ticket）。显式打开后退回旧行为，
+    # 仅用于暂时改不了客户端的部署。
+    allow_query_token: bool = False
     command_timeout: int = 60
 
     # --- 审批 ---
@@ -190,10 +236,23 @@ class Config:
     # 记忆总开关。关掉后：不读不写记忆、不注册 remember 工具、不注入记忆段
     #（行为与未实现前逐字节一致）。默认**开** —— 记忆只在本机、写入恒经人审。
     memory_enabled: bool = True
+    # 记忆自动写入（M35-E4）：是否注册 `remember` 工具。默认**开** = 现状；
+    # 关掉后模型没有任何「提议写入记忆」的通道，界面仍可手工增改删。
+    # 注意：工具仍恒 `Risk.REVIEW`（ADR-008），这里只控制是否暴露该通道。
+    memory_auto_write: bool = True
+    # 全局记忆开关（Qoder 式面板）：关掉后 user 作用域的记忆不注入、
+    # 面板全局卡显示为停用。默认**开**。
+    memory_global_enabled: bool = True
+    # 项目记忆开关（Qoder 式面板）：关掉后 project / agent 作用域的记忆
+    # 不注入、`remember` 工具拒绝写入。默认**开**。
+    memory_project_enabled: bool = True
     # 记忆条数上限（用户级库的容量闸）。超了明确拒绝新写入，而不是静默丢旧的。
     memory_max_items: int = 200
     # 每轮任务注入几条相关记忆（按词法相关度取 top-N）；0 = 不注入。
     memory_inject_limit: int = 5
+    # 注入记忆的 token 预算（估算口径）：条数之外再按长度封顶，
+    # 防止几条长偏好把系统提示挤爆。0 = 只看条数上限。
+    memory_inject_tokens: int = 1200
     # 记忆库位置。空 = ~/.vibe/memories.db（用户级，跨工作区可见）。
     memory_db: str = ""
 
@@ -233,6 +292,11 @@ class Config:
     # 正好落在 ADR-039 已经放行的那一条 `frame-src` 里，不新增第二个放宽点。
     preview_remote: bool = False
 
+    # --- 预览反推源码（M35-E3）---
+    # 默认**关**：开启后界面才出现「选取元素」入口、`/api/preview/resolve`
+    # 才可用。只读、不落盘；映射失败如实回原因，绝不伪造位置。
+    preview_source_map: bool = False
+
     # --- 内联补全 / 行内改写（D3）---
     # 内联补全（Tab）开关。补全只产文本、不落盘，因此不触发审批闸门；
     # 关掉后 /api/complete 直接拒绝（界面据此隐藏补全能力）。
@@ -243,6 +307,19 @@ class Config:
     # 否则 token 不可控、首字变慢。0 = 不截断。
     completion_prefix_chars: int = 4000
     completion_suffix_chars: int = 2000
+    # --- 补全增强（M35-E1）---
+    # 默认**关**：关着时 /api/complete 的请求体、提示词与返回字段与改造前
+    # 逐字节一致；也不暴露 LSP `additionalTextEdits` 与 apply 端点。
+    completion_enhanced: bool = False
+    # 块补全最多输出多少行。太大拖慢首字，夹在 1..32。
+    completion_block_lines: int = 8
+
+    # --- 上下文源扩展（M35-E2）---
+    # 默认**关**：关着时 refs 仍只认 file/folder/symbol/image，错误文案不变。
+    # 开启后新增 term（终端快照）/ web（已抓取网页）/ docs（文档目录）三类。
+    context_refs_extended: bool = False
+    # docs 目录最多扫多少个文件（防止把整个仓库塞进上下文）。
+    refs_docs_max_files: int = 200
 
     # --- 语言服务器（E）---
     # auto = 探测到就启用、探测不到就降级（默认）；on = 强制要求（探测不到时端点
@@ -250,6 +327,55 @@ class Config:
     lsp_mode: str = "auto"
     # 空闲多少秒后自动 shutdown 语言服务器进程（不常驻）。0 = 不自动回收。
     lsp_idle_seconds: int = 300
+    # 跨文件引用 / 大纲的返回条数上限（M19）。超限只回总数与 truncated，
+    # 不静默丢数据 —— 界面要能告诉用户「还有更多」。
+    lsp_references_max: int = 500
+    lsp_symbols_max: int = 500
+    # 调用图 BFS 深度上限（1..5）。再深通常已经不是「看一眼调用关系」，
+    # 而是全仓分析，收益低且容易把界面拖死。
+    lsp_call_depth: int = 3
+    # 单次代码操作列表的条数上限（M19）。操作由服务器决定，这里只防刷屏。
+    lsp_actions_max: int = 50
+
+    # --- Git 历史与冲突（M21）---
+    # 提交历史默认每页条数与硬上限（1..500）。只影响只读历史视图；
+    # 既有 log()（生成提交信息时最多取 50 条）的语义不变。
+    git_history_limit: int = 50
+    # 冲突文件预览的字符上限（4096..1000000）。超限回 truncated=true，
+    # 界面提示「内容已截断」，不静默丢数据。
+    git_conflict_chars: int = 200_000
+    # 单次提交详情补丁的字符上限（4096..1000000）。历史视图只读。
+    git_commit_chars: int = 400_000
+    # --- Git 历史深挖（M22）---
+    # 逐行归属（blame）输出的字符上限（4096..1000000）。按完整行截断，
+    # 超限回 truncated=true；只影响只读视图，不改变 git 行为。
+    git_blame_chars: int = 200_000
+    # 两个修订对比的补丁字符上限（4096..1000000）。只读；超限回 truncated=true。
+    git_compare_chars: int = 400_000
+    # --- 全局搜索替换（M23）---
+    # 单次搜索的总命中上限（1..2000）。只影响界面的跨文件检索，
+    # 不改变 Agent 的 grep 工具语义；超限回 truncated=true。
+    search_max_results: int = 200
+    # 命中条目上下文的行数（0..5）。0 = 不带上下文。
+    search_context_lines: int = 2
+    # 单次批量替换允许的文件数（1..500）。超过直接 400，不静默截断。
+    replace_max_files: int = 50
+
+    # --- 诊断与自愈（M20）---
+    # 诊断面默认**开**：只读概览 + 用户点击才跑的导出/自检/修复，不后台轮询、
+    # 不写盘、不外发。关掉（VIBE_DIAGNOSTICS=0）时三个动作端点与面板一并消失，
+    # 行为与改造前逐字节一致。
+    diagnostics_enabled: bool = True
+    # 导出包里携带的审计元数据条数上限（1..2000）。审计本身只有元数据，
+    # 这里限的是条数，防止长链把包撑到不可读。
+    diagnostics_audit_entries: int = 200
+    # 导出包里日志环的字符预算（0..200000）。0 = 不带日志。
+    diagnostics_log_chars: int = 32_000
+    # 关键链路耗时采样（M20）。默认开：只进内存环形缓冲，零 I/O、零事件、
+    # 零落盘；关掉后 record() 只是一个 if 返回，外部行为与改造前一致。
+    timing_enabled: bool = True
+    # 每个 span 保留多少个最近样本（10..2000）。只影响内存与百分位精度。
+    timing_sample_limit: int = 200
 
     # --- MCP 客户端（L / P1-6）---
     # 默认**关**：开启后会按需 spawn 外部 MCP server 进程（那是别人的代码）。
@@ -349,6 +475,38 @@ class Config:
     async_agent_max: int = 4
     # 单个后台任务的超时（秒）。超时即终止并报告（防单个任务把线程池占满）。
     async_agent_timeout: int = 600
+    # 任务看板（M35-E5）：默认**关**。开启后 `/api/tasks/board` 才可用，
+    # 界面才出现排队 / 依赖 / 产物 / 重试视图；只读聚合，不新增执行通道。
+    task_board_enabled: bool = False
+    # 治理面任务下发（D2）：默认**关**。开启后客户端轮询治理面领取任务，
+    # 只投只读后台任务池，回报状态 + 截断摘要；未接入治理面时不启动。
+    task_dispatch_enabled: bool = False
+    # 轮询间隔（秒）。下限 1 秒，防忙轮询。
+    task_dispatch_interval: int = 5
+
+    # --- 输入区 V2（Composer，对齐 Trae 形态）---
+    # 默认**关**：关闭时不生成任何新 DOM、不新增请求，界面与改造前一致。
+    # 开启后输入区改为「文本框 + 底部工具栏（＋/审批/上下文/模型/Agent/发送）」。
+    composer_v2: bool = False
+
+    # --- 办公生态连接器（M35-F，可选）---
+    # 默认**关**：关着时零外联、`/api/settings` 不追加连接器字段、界面不渲染
+    # 连接器区块，行为与改造前逐字节一致。开启后只把「任务 / 审批 / 结果」
+    # 的**通知与本地链接**发到飞书自定义机器人 webhook；代码正文、diff、
+    # prompt 一律不发送（ADR-006 口径）。webhook 属用户级密钥，存
+    # `~/.vibe/settings.json` 的 `connector_webhook`，读回只给 host。
+    connector_enabled: bool = False
+    # 单次发送超时（秒），夹在 1..30。
+    connector_timeout: int = 5
+    # 通知正文上限（字符），夹在 100..2000。
+    connector_max_chars: int = 600
+
+    # --- 办公产物（M35-G 最小路径）---
+    # 默认**关**：开启后才注册 `artifact_write` 工具，把结构化数据渲染成
+    # Markdown / CSV / HTML 单文件。落盘复用 `write_file` 的 PathGuard /
+    # 检查点 / diff / 审批 / 审计，**恒为 REVIEW 级**，不是新的写盘通道。
+    # 关着时工具清单与 `tools.__all__` 逐字节不变。
+    artifact_enabled: bool = False
 
     # --- 定时任务调度（M10）---
     # 默认**关**：开启后 host 侧才暴露 `/api/schedules` 端点，允许**用户本人**
@@ -379,13 +537,35 @@ class Config:
     # 智能体档案落 `<workspace>/.vibe/agents.json`（恒随工作区）；讨论面结构只读
     # （复用 `build_readonly_registry()` 白名单），写盘仍回主 Agent 走审批漏斗。
     collaboration_enabled: bool = False
+    # --- 协作执行升级（M32）---
+    # 事实包注入：草案创建时把工作区事实基线带给协调/执行/验收三方。
+    # 关闭后协作行为回到 M31（不构建、不落库、不进提示）。
+    collaboration_context_pack: bool = True
+    # 失败自动重试次数（0–3）：默认 1 次，即「首次 + 自动重试 1 次」。
+    collaboration_retries: int = 1
+    # 应用记录保留期（M35-H1，天）。0 = 不清理（默认）：交付记录与备份保持
+    # 只增不减，行为与改造前逐字节一致。显式开启后，启动协作服务时清掉
+    # 早于保留期、且已终态、且不再被任何项目 `applied` 引用的记录与备份。
+    # **审计日志永不清理** —— 这里只碰 `.vibe/collaborations/applied`。
+    collaboration_apply_retention_days: int = 0
     multi_agent_enabled: bool = False
+    # 外部发言后端可用的命令（M34-B）：逗号分隔的可执行文件 basename。
+    # 用户级设置（~/.vibe/settings.json 的 agent_cli_allowed）可扩充；**不放在
+    # 工作区配置里** —— 否则带 agent-backends.json 的恶意仓库能自行授权任意命令。
+    agent_cli_allowed: str = "codex"
     # 实时互监（B2）：监控档位、观测预算、举手次数上限、首轮是否放开正文
     multi_agent_monitor: str = "live"
     multi_agent_observe_chars: int = 600
     multi_agent_observe_ratio: float = 0.005
     multi_agent_interject_max: int = 2
     multi_agent_first_round_live: bool = False
+    # M31-C：≥3 位参与者时首轮并行发言。默认开；关掉后行为回到 M30 的串行。
+    multi_agent_parallel_first_round: bool = True
+    # 第 ≥2 轮并行发言（M36）：每位发言只依赖上一轮快照，可并发；收口仍在主线程。
+    multi_agent_parallel_rounds: bool = True
+    # 每次发言的模型迭代上限（M36）：默认 1 = 单次调用（不跑工具循环），
+    # 需要查证可调到 2–4。取值为 1–4，越界钳制。
+    multi_agent_turn_iterations: int = 1
 
     # --- 代码审阅工作流（M9-H）---
     # 默认**关**：开启后 Agent 多出一个 `review_changes` 工具（SAFE，只读：不改盘、
@@ -488,6 +668,84 @@ class Config:
     # 与 `remote_default` 同范式：给了也只是省一次手动切换，绕不开 `VIBE_REMOTE`。
     remote_workspace: str = ""
 
+    # --- 调试器（M17 / ADR-044）---
+    # 默认**关**：关着时无端点、无线程、无子进程、无页签、无新事件，
+    # 工具清单 / 提示词 / 事件流与未实现前**逐字节一致**。
+    # 调试是**用户本人动作**（ADR-011），不进 Agent 审批漏斗；
+    # 同时**不向 Agent 注册任何调试工具** —— 「Agent 自己开调试」从结构上堵死。
+    debug_enabled: bool = False
+    # 显式适配器命令覆盖（如 `python -m debugpy.adapter`）。空 = 按被调文件后缀探。
+    # 这是**用户配置**（环境变量），不是模型输入；argv 仍按 argv 数组直连、shell=False。
+    debug_adapter: str = ""
+    # launch 配置路径覆盖。空 = <workspace>/.vibe/debug.json（宿主资产，宿主直写）。
+    debug_config: str = ""
+    # 单请求等待上限（秒），下限 1（防配成 0 变成立即超时）。
+    debug_request_timeout: int = 20
+    # 断点总数上限，防止一次塞入海量断点把适配器压垮。
+    debug_max_breakpoints: int = 100
+
+    # --- 调试器增强（M18 / ADR-046）---
+    # 监视表达式条数上限。watch 是持久列表，暂停后逐条重算；条数不设限会把
+    # 每次暂停都变成一批请求，适配器会明显变慢。下限 1。
+    debug_watch_max: int = 20
+    # 单次内存读取字节上限（下限 16、上限 65536）。只读视图，不写内存；
+    # 上限既防一次拉爆适配器，也防界面因超长 hex 卡死。
+    debug_memory_max_bytes: int = 4096
+    # 线程列表上限。多线程程序动辄上百个线程，全量返回会把界面与事件流撑大。
+    debug_threads_max: int = 64
+    # 远程 attach 总闸（M18 / ADR-047）：**默认关**。关着时非回环 host 一律拒绝，
+    # 只有 127.0.0.1 / ::1 / localhost / 空 host 仍可直连（与 ADR-014 一致）。
+    # 开启后仍须命中 `debug_remote_hosts` 允许列表 —— 两道闸同时满足才放行。
+    debug_remote_enabled: bool = False
+    # 远程 attach 主机允许列表（逗号分隔）。空 = 只允许回环地址。
+    # 它只放宽「适配器往哪连」，**不新开任何监听端口**（本机适配器向外连）。
+    debug_remote_hosts: str = ""
+
+    # --- 扩展目录（M17 / ADR-045）---
+    # 默认**关**：关着时无端点、无页签、无清单文件、无新事件，行为与未实现前
+    # **逐字节一致**。扩展 == 声明式 MCP server 条目（**不新造**清单机制、
+    # 不做插件运行时），安装 / 启停 / 重载直接复用 mcp/registry.py。
+    extensions_enabled: bool = False
+    # 内置目录清单路径覆盖。空 = 随包内置清单（纯本机，不联网检索 / 下载）。
+    extensions_catalog: str = ""
+    # 指纹台账落点覆盖。空 = ~/.vibe/extensions.json（家目录不可写时回退
+    # <workspace>/.vibe/extensions.json）。
+    extensions_state: str = ""
+    # 清单条目上限。
+    extensions_max_entries: int = 64
+
+    # --- 本地分发（M35-C）---
+    # 默认**关**：关着时无端点、无面板、无包读写、无新事件，行为与未实现前
+    # 一致。开启后只走本机文件 / 内网静态源，不接公网市场。
+    distribution_enabled: bool = False
+
+    # --- Spec 驱动开发（M35-D）---
+    # 默认**关**：关着时无 /spec 命令、无 spec 工具、无端点、计划卡无 spec 字段，
+    # 命令帮助与工具清单逐字节不变。开启后才会读写 docs/specs 与 .vibe/specs.json。
+    spec_enabled: bool = False
+
+    # --- 办公套件（军工离线办公 AI 套件 P0 骨架）---
+    # 四大办公技能的活动栏入口门控：默认**关** —— 关着时按钮不渲染、
+    # 面板打不开、状态端点 400，行为与未实现前一致（与其它特性同一纪律）。
+    # VIBE_PPT=1        → PPT 生成（ppt-master 流水线，P1 接入）
+    # VIBE_MEETING=1    → 智能会议纪要（FunASR 离线转写，P2 接入）
+    # VIBE_DOCFORMAT=1  → 公文排版（Word-Formatter-Pro doc-format，P1.5 接入）
+    # VIBE_CONVERT=1    → 文档转换（PDF/图片→Word，P1.6 接入）
+    office_ppt_enabled: bool = False
+    office_meeting_enabled: bool = False
+    office_docformat_enabled: bool = False
+    office_convert_enabled: bool = False
+    # P2 差异化钩子（自研护城河功能，竞品空白领域）：
+    # VIBE_GJB=1    → 军标排版（GJB 页边距/页码/密级标识注入）
+    # VIBE_SECRET=1 → 涉密审查（规则引擎 + LLM 语义双通道）
+    # VIBE_QUIZ=1   → AI 出题（文档 → 结构化试题 → Word 试卷）
+    office_gjb_enabled: bool = False
+    office_secret_enabled: bool = False
+    office_quiz_enabled: bool = False
+    # P3 扩量功能：
+    # VIBE_PROOF=1 → 文档纠错（LLM 分段审校 → 报告 + 修订稿）
+    office_proof_enabled: bool = False
+
     @classmethod
     def load(cls, workspace: str | Path, **overrides: object) -> "Config":
         """从环境变量 + 显式覆盖构建配置。"""
@@ -526,12 +784,20 @@ class Config:
             max_iterations=_env_int("VIBE_MAX_ITERATIONS", cls.max_iterations),
             max_context_chars=_env_int("VIBE_MAX_CONTEXT_CHARS", cls.max_context_chars),
             tool_output_limit=_env_int("VIBE_TOOL_OUTPUT_LIMIT", cls.tool_output_limit),
-            # 上下文窗口管理（P2-17）
+            # 上下文窗口管理（P2-17 / B1）
             context_budget_tokens=_env_int(
                 "VIBE_CONTEXT_BUDGET_TOKENS", cls.context_budget_tokens
             ),
+            context_window_tokens=_env_int(
+                "VIBE_CONTEXT_WINDOW_TOKENS", cls.context_window_tokens
+            ),
+            context_budget_ratio=_env_float(
+                "VIBE_CONTEXT_BUDGET_RATIO", cls.context_budget_ratio
+            ),
             prompt_cache=_env_choice("VIBE_PROMPT_CACHE", cls.prompt_cache, _CACHE_MODES),
-            compact_on_trim=_env_bool("VIBE_COMPACT_ON_TRIM", cls.compact_on_trim),
+            compact_on_trim=normalize_compact_mode(
+                _env_str("VIBE_COMPACT_ON_TRIM", cls.compact_on_trim)
+            ),
             allow_write=_env_bool("VIBE_ALLOW_WRITE", cls.allow_write),
             allow_shell=_env_bool("VIBE_ALLOW_SHELL", cls.allow_shell),
             allow_network_commands=_env_bool(
@@ -540,7 +806,16 @@ class Config:
             allow_sensitive_read=_env_bool(
                 "VIBE_ALLOW_SENSITIVE_READ", cls.allow_sensitive_read
             ),
+            # 令牌通道（M35-H2）：默认只认请求头，查询参数需显式放行。
+            allow_query_token=_env_bool(
+                "VIBE_ALLOW_QUERY_TOKEN", cls.allow_query_token
+            ),
             command_timeout=_env_int("VIBE_COMMAND_TIMEOUT", cls.command_timeout),
+            # 审批模式（Composer）：仅 SAFE 级可自动放行；
+            # REVIEW 级恒人工确认（ADR-008），无对应环境变量入口。
+            auto_approve_safe=_env_bool(
+                "VIBE_AUTO_APPROVE_SAFE", cls.auto_approve_safe
+            ),
             # 注意：REVIEW 级自动放行不可配置（ADR-008 红线），
             # 已移除 VIBE_AUTO_APPROVE_REVIEW 环境变量入口；
             # 字段保留默认值，仅由治理面策略做「只收紧」，审批闸门不读它。
@@ -566,9 +841,21 @@ class Config:
                 "VIBE_RULES_GLOBAL_MAX_BYTES", cls.global_rules_max_bytes
             ),
             memory_enabled=_env_bool("VIBE_MEMORY", cls.memory_enabled),
+            memory_auto_write=_env_bool(
+                "VIBE_MEMORY_AUTO_WRITE", cls.memory_auto_write
+            ),
+            memory_global_enabled=_env_bool(
+                "VIBE_MEMORY_GLOBAL", cls.memory_global_enabled
+            ),
+            memory_project_enabled=_env_bool(
+                "VIBE_MEMORY_PROJECT", cls.memory_project_enabled
+            ),
             memory_max_items=_env_int("VIBE_MEMORY_MAX", cls.memory_max_items),
             memory_inject_limit=_env_int(
                 "VIBE_MEMORY_INJECT", cls.memory_inject_limit
+            ),
+            memory_inject_tokens=_env_int(
+                "VIBE_MEMORY_INJECT_TOKENS", cls.memory_inject_tokens
             ),
             memory_db=_env_str("VIBE_MEMORY_DB", cls.memory_db),
             # 语义检索（B5）
@@ -586,6 +873,10 @@ class Config:
             preview_external=_env_bool("VIBE_PREVIEW_EXTERNAL", cls.preview_external),
             # 远端设备预览（P3）：默认关；开启后界面可把远端环回端口转发到本机。
             preview_remote=_env_bool("VIBE_PREVIEW_REMOTE", cls.preview_remote),
+            # 预览反推源码（M35-E3）：默认关，关着时端点 400 且界面无入口。
+            preview_source_map=_env_bool(
+                "VIBE_PREVIEW_SOURCE_MAP", cls.preview_source_map
+            ),
             # 内联补全 / 行内改写（D3）
             fim_enabled=_env_bool("VIBE_FIM", cls.fim_enabled),
             completion_max_tokens=_env_int(
@@ -597,9 +888,98 @@ class Config:
             completion_suffix_chars=_env_int(
                 "VIBE_COMPLETION_SUFFIX_CHARS", cls.completion_suffix_chars
             ),
+            # 补全增强（M35-E1）：默认关；块行数夹在 1..32。
+            completion_enhanced=_env_bool(
+                "VIBE_COMPLETION_ENHANCED", cls.completion_enhanced
+            ),
+            completion_block_lines=min(
+                32,
+                max(1, _env_int("VIBE_COMPLETION_BLOCK_LINES", cls.completion_block_lines)),
+            ),
+            # 上下文源扩展（M35-E2）：默认关；docs 扫描上限夹在 1..2000。
+            context_refs_extended=_env_bool(
+                "VIBE_REFS_EXTENDED", cls.context_refs_extended
+            ),
+            refs_docs_max_files=min(
+                2000,
+                max(1, _env_int("VIBE_REFS_DOCS_MAX", cls.refs_docs_max_files)),
+            ),
             # 语言服务器（E）
             lsp_mode=_env_lsp_mode("VIBE_LSP", cls.lsp_mode),
             lsp_idle_seconds=_env_int("VIBE_LSP_IDLE", cls.lsp_idle_seconds),
+            # 代码智能（M19 / ADR-048）：只影响只读查询的返回上限与调用图深度。
+            # 夹紧到 [1, 5000]：0 会让引用列表恒为空，过大则一次回包失控。
+            lsp_references_max=min(
+                5000,
+                max(1, _env_int("VIBE_LSP_REFS_MAX", cls.lsp_references_max)),
+            ),
+            lsp_symbols_max=min(
+                5000,
+                max(1, _env_int("VIBE_LSP_SYMBOLS_MAX", cls.lsp_symbols_max)),
+            ),
+            # 深度夹在 [1, 5]：0 等于只看根节点，>5 变成全仓遍历。
+            lsp_call_depth=min(
+                5, max(1, _env_int("VIBE_LSP_CALL_DEPTH", cls.lsp_call_depth))
+            ),
+            lsp_actions_max=min(
+                200,
+                max(1, _env_int("VIBE_LSP_ACTIONS_MAX", cls.lsp_actions_max)),
+            ),
+            # Git 历史与冲突（M21）：只影响只读视图的分页与文本长度，
+            # 不改变任何既有 Git 写操作的语义。
+            git_history_limit=min(
+                500,
+                max(1, _env_int("VIBE_GIT_HISTORY_LIMIT", cls.git_history_limit)),
+            ),
+            git_conflict_chars=min(
+                1_000_000,
+                max(4_096, _env_int("VIBE_GIT_CONFLICT_CHARS", cls.git_conflict_chars)),
+            ),
+            git_commit_chars=min(
+                1_000_000,
+                max(4_096, _env_int("VIBE_GIT_COMMIT_CHARS", cls.git_commit_chars)),
+            ),
+            # Git 历史深挖（M22）：只影响 blame 输出与修订对比补丁的长度上限，
+            # 不改变任何既有 Git 读写操作的语义。
+            git_blame_chars=min(
+                1_000_000,
+                max(4_096, _env_int("VIBE_GIT_BLAME_CHARS", cls.git_blame_chars)),
+            ),
+            git_compare_chars=min(
+                1_000_000,
+                max(4_096, _env_int("VIBE_GIT_COMPARE_CHARS", cls.git_compare_chars)),
+            ),
+            # 全局搜索替换（M23）：只影响界面检索与批量替换的上限，
+            # 不改变 Agent 工具与既有保存语义。
+            search_max_results=min(
+                2_000,
+                max(1, _env_int("VIBE_SEARCH_MAX_RESULTS", cls.search_max_results)),
+            ),
+            search_context_lines=min(
+                5,
+                max(0, _env_int("VIBE_SEARCH_CONTEXT_LINES", cls.search_context_lines)),
+            ),
+            replace_max_files=min(
+                500,
+                max(1, _env_int("VIBE_REPLACE_MAX_FILES", cls.replace_max_files)),
+            ),
+            # 诊断与自愈（M20）：只影响本机只读诊断的装配与体积上限。
+            # 审计条数夹在 [1, 2000]、日志字符夹在 [0, 200000]、
+            # 采样窗口夹在 [10, 2000]，0 会让采样失去统计意义。
+            diagnostics_enabled=_env_bool("VIBE_DIAGNOSTICS", cls.diagnostics_enabled),
+            diagnostics_audit_entries=min(
+                2000,
+                max(1, _env_int("VIBE_DIAG_AUDIT_MAX", cls.diagnostics_audit_entries)),
+            ),
+            diagnostics_log_chars=min(
+                200_000,
+                max(0, _env_int("VIBE_DIAG_LOG_CHARS", cls.diagnostics_log_chars)),
+            ),
+            timing_enabled=_env_bool("VIBE_TIMING", cls.timing_enabled),
+            timing_sample_limit=min(
+                2000,
+                max(10, _env_int("VIBE_TIMING_SAMPLES", cls.timing_sample_limit)),
+            ),
             # MCP 客户端（L / P1-6）
             mcp_enabled=_env_bool("VIBE_MCP", cls.mcp_enabled),
             mcp_config=_env_str("VIBE_MCP_CONFIG", cls.mcp_config),
@@ -645,6 +1025,44 @@ class Config:
             async_agent_timeout=_env_int(
                 "VIBE_ASYNC_AGENT_TIMEOUT", cls.async_agent_timeout
             ),
+            # 任务看板（M35-E5）：默认关，关着时 /api/tasks/board 回 400。
+            task_board_enabled=_env_bool(
+                "VIBE_TASK_BOARD", cls.task_board_enabled
+            ),
+            # 治理面任务下发（D2）：默认关，开启后轮询领取并投只读后台任务池。
+            task_dispatch_enabled=_env_bool(
+                "VIBE_TASK_DISPATCH", cls.task_dispatch_enabled
+            ),
+            task_dispatch_interval=max(
+                1,
+                _env_int("VIBE_TASK_DISPATCH_INTERVAL", cls.task_dispatch_interval),
+            ),
+            # 输入区 V2（Composer）：默认关，关着时不生成工具栏 DOM。
+            composer_v2=_env_bool("VIBE_COMPOSER_V2", cls.composer_v2),
+            # 办公生态连接器（M35-F）：默认关，关着时零外联、零界面变化。
+            connector_enabled=_env_bool(
+                "VIBE_CONNECTOR", cls.connector_enabled
+            ),
+            connector_timeout=max(
+                1,
+                min(
+                    30,
+                    _env_int(
+                        "VIBE_CONNECTOR_TIMEOUT", cls.connector_timeout
+                    ),
+                ),
+            ),
+            connector_max_chars=max(
+                100,
+                min(
+                    2000,
+                    _env_int(
+                        "VIBE_CONNECTOR_MAX_CHARS", cls.connector_max_chars
+                    ),
+                ),
+            ),
+            # 办公产物（M35-G）：默认关，关着时工具注册表逐字节不变。
+            artifact_enabled=_env_bool("VIBE_ARTIFACTS", cls.artifact_enabled),
             # 定时任务调度（M10）：默认关，启用后才暴露 /api/schedules 端点
             scheduler_enabled=_env_bool("VIBE_SCHEDULER", cls.scheduler_enabled),
             scheduler_db=_env_str("VIBE_SCHEDULER_DB", cls.scheduler_db),
@@ -658,7 +1076,24 @@ class Config:
             ),
             # 多智能体讨论（M14）：默认关，启用后才暴露 /api/agents 与讨论端点
             collaboration_enabled=_env_bool("VIBE_COLLABORATION", cls.collaboration_enabled),
+            collaboration_context_pack=_env_bool(
+                "VIBE_COLLABORATION_CONTEXT", cls.collaboration_context_pack
+            ),
+            collaboration_retries=_env_int(
+                "VIBE_COLLABORATION_RETRIES", cls.collaboration_retries
+            ),
+            # 应用记录保留期（M35-H1）：0 = 不清理；负数按 0 处理。
+            collaboration_apply_retention_days=max(
+                0,
+                _env_int(
+                    "VIBE_COLLAB_APPLY_RETENTION_DAYS",
+                    cls.collaboration_apply_retention_days,
+                ),
+            ),
             multi_agent_enabled=_env_bool("VIBE_MULTI_AGENT", cls.multi_agent_enabled),
+            agent_cli_allowed=_env_str(
+                "VIBE_AGENT_CLI_ALLOW", cls.agent_cli_allowed
+            ),
             multi_agent_monitor=_env_str("VIBE_MULTI_AGENT_MONITOR", cls.multi_agent_monitor),
             multi_agent_observe_chars=_env_int(
                 "VIBE_MULTI_AGENT_OBSERVE_CHARS", cls.multi_agent_observe_chars
@@ -671,6 +1106,24 @@ class Config:
             ),
             multi_agent_first_round_live=_env_bool(
                 "VIBE_MULTI_AGENT_FIRST_ROUND_LIVE", cls.multi_agent_first_round_live
+            ),
+            multi_agent_parallel_first_round=_env_bool(
+                "VIBE_MULTI_AGENT_PARALLEL_FIRST_ROUND",
+                cls.multi_agent_parallel_first_round,
+            ),
+            multi_agent_parallel_rounds=_env_bool(
+                "VIBE_MULTI_AGENT_PARALLEL_ROUNDS",
+                cls.multi_agent_parallel_rounds,
+            ),
+            multi_agent_turn_iterations=max(
+                1,
+                min(
+                    4,
+                    _env_int(
+                        "VIBE_MULTI_AGENT_TURN_ITERATIONS",
+                        cls.multi_agent_turn_iterations,
+                    ),
+                ),
             ),
             # 代码审阅工作流（M9-H）：默认关，启用后才注册 review_changes 工具
             review_enabled=_env_bool("VIBE_REVIEW", cls.review_enabled),
@@ -716,6 +1169,68 @@ class Config:
             # 远程工作区（M13 / ADR-042）：初值可选，空 = 本机模式。
             # 真正的门控是 `VIBE_REMOTE` —— 本项给值也绕不开它。
             remote_workspace=_env_str("VIBE_REMOTE_WORKSPACE", cls.remote_workspace),
+            # 调试器（M17 / ADR-044）：默认关，关着时无端点/线程/子进程/事件
+            debug_enabled=_env_bool("VIBE_DEBUG", cls.debug_enabled),
+            debug_adapter=_env_str("VIBE_DEBUG_ADAPTER", cls.debug_adapter),
+            debug_config=_env_str("VIBE_DEBUG_CONFIG", cls.debug_config),
+            # 单请求超时下限 1 秒：配成 0 会让每个请求立即超时，纯属自伤。
+            debug_request_timeout=max(
+                1, _env_int("VIBE_DEBUG_TIMEOUT", cls.debug_request_timeout)
+            ),
+            debug_max_breakpoints=max(
+                1,
+                _env_int("VIBE_DEBUG_MAX_BREAKPOINTS", cls.debug_max_breakpoints),
+            ),
+            # 调试器增强（M18 / ADR-046）：watch 条数、单次内存字节、线程上限
+            debug_watch_max=max(
+                1, _env_int("VIBE_DEBUG_WATCH_MAX", cls.debug_watch_max)
+            ),
+            # 内存单次上限夹在 [16, 65536]：太小读不到一个结构体，太大把界面拖死
+            debug_memory_max_bytes=min(
+                65536,
+                max(
+                    16,
+                    _env_int(
+                        "VIBE_DEBUG_MEMORY_MAX", cls.debug_memory_max_bytes
+                    ),
+                ),
+            ),
+            debug_threads_max=max(
+                1, _env_int("VIBE_DEBUG_THREADS_MAX", cls.debug_threads_max)
+            ),
+            # 远程 attach（M18 / ADR-047）：默认关；空 allowlist = 只允许回环
+            debug_remote_enabled=_env_bool(
+                "VIBE_DEBUG_REMOTE", cls.debug_remote_enabled
+            ),
+            debug_remote_hosts=_env_str(
+                "VIBE_DEBUG_REMOTE_HOSTS", cls.debug_remote_hosts
+            ),
+            # 扩展目录（M17 / ADR-045）：默认关，关着时无端点/页签/清单/事件
+            extensions_enabled=_env_bool("VIBE_EXTENSIONS", cls.extensions_enabled),
+            extensions_catalog=_env_str(
+                "VIBE_EXTENSIONS_CATALOG", cls.extensions_catalog
+            ),
+            extensions_state=_env_str("VIBE_EXTENSIONS_STATE", cls.extensions_state),
+            extensions_max_entries=max(
+                1, _env_int("VIBE_EXTENSIONS_MAX", cls.extensions_max_entries)
+            ),
+            # 本地分发（M35-C）：默认关，关着时无端点/面板/包读写/事件
+            distribution_enabled=_env_bool(
+                "VIBE_DISTRIBUTION", cls.distribution_enabled
+            ),
+            # Spec 驱动开发（M35-D）：默认关，关着时无命令/工具/端点/spec 字段
+            spec_enabled=_env_bool("VIBE_SPEC", cls.spec_enabled),
+            # 办公套件四入口（P0 骨架）：默认关，各自独立门控活动栏按钮与端点
+            office_ppt_enabled=_env_bool("VIBE_PPT", cls.office_ppt_enabled),
+            office_meeting_enabled=_env_bool("VIBE_MEETING", cls.office_meeting_enabled),
+            office_docformat_enabled=_env_bool(
+                "VIBE_DOCFORMAT", cls.office_docformat_enabled
+            ),
+            office_convert_enabled=_env_bool("VIBE_CONVERT", cls.office_convert_enabled),
+            office_gjb_enabled=_env_bool("VIBE_GJB", cls.office_gjb_enabled),
+            office_secret_enabled=_env_bool("VIBE_SECRET", cls.office_secret_enabled),
+            office_quiz_enabled=_env_bool("VIBE_QUIZ", cls.office_quiz_enabled),
+        office_proof_enabled=_env_bool("VIBE_PROOF", cls.office_proof_enabled),
         )
 
         if overrides:
@@ -723,7 +1238,8 @@ class Config:
             if unknown:
                 raise ConfigError(f"未知配置项: {', '.join(sorted(unknown))}")
             cfg = replace(cfg, **overrides)  # type: ignore[arg-type]
-        return cfg
+        # overrides 也可能带旧布尔（compact_on_trim=True/False），统一归一。
+        return replace(cfg, compact_on_trim=normalize_compact_mode(cfg.compact_on_trim))
 
     @property
     def audit_path(self) -> Path:
@@ -751,6 +1267,40 @@ class Config:
         if self.mcp_config:
             return Path(self.mcp_config).expanduser()
         return self.workspace / ".vibe" / "mcp.json"
+
+    @property
+    def debug_config_path(self) -> Path:
+        """调试 launch 配置落点（M17）：显式 `debug_config` 优先，否则 `.vibe/debug.json`。
+
+        宿主资产（与 `.vibe/checkpoints`、`.vibe/scheduler.db` 同范式）——
+        宿主按绝对路径直写，**不走**模型写盘通道，模型仍不可写 `.vibe/`。
+        """
+        if self.debug_config:
+            return Path(self.debug_config).expanduser()
+        return self.workspace / ".vibe" / "debug.json"
+
+    @property
+    def extensions_state_path(self) -> Path:
+        """扩展指纹台账落点（M17）：显式 `extensions_state` 优先。
+
+        默认 `~/.vibe/extensions.json`（用户级，跨工作区共享）；家目录不可写
+        （沙箱 / CI / 只读 HOME）时回退 `<workspace>/.vibe/extensions.json`，
+        与 VIBE_MEMORY / VIBE_UPDATE_DIR 的逃生范式一致 —— 宁可落到工作区，
+        也不因为写不进去而让整块功能报错。
+        """
+        if self.extensions_state:
+            return Path(self.extensions_state).expanduser()
+        home = Path.home() / ".vibe" / "extensions.json"
+        try:
+            probe = home.parent
+            # 目录可能还不存在：向上找到第一个存在的祖先再判断可写性。
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            if not os.access(probe, os.W_OK):
+                return self.workspace / ".vibe" / "extensions.json"
+        except OSError:
+            return self.workspace / ".vibe" / "extensions.json"
+        return home
 
     @property
     def web_search_endpoint(self) -> str:

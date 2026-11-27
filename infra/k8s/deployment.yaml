@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibe-governance
+  namespace: vibe-governance
+  labels:
+    app.kubernetes.io/name: vibe-governance
+    app.kubernetes.io/part-of: vibe-coding
+spec:
+  # 多实例：共享 PG + 统一 JWT_SECRET + Ingress 终止 TLS。
+  # 单实例部署请把 replicas 调成 1，并把 ConfigMap 的 MULTI_INSTANCE 改成 "0"。
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibe-governance
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibe-governance
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      # 优先把副本打散到不同节点；单节点测试集群也能调度（preferred，不是 required）。
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: vibe-governance
+      containers:
+        - name: governance
+          # 由公司内网镜像仓库替换；镜像内需可执行 `python -m vibe_server`。
+          image: vibe-governance:0.1.0
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "vibe_server", "serve"]
+          envFrom:
+            - configMapRef:
+                name: vibe-governance
+            - secretRef:
+                name: vibe-governance-secrets
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+          # liveness 只探 TCP：/healthz 在存储故障时返回 503，接 liveness 会导致
+          # 「存储抖动 → 全部实例重启 → 抖动放大」。存储状态交给 readiness 摘流。
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # DATA_DIR 落在 emptyDir：多实例下 JWT_SECRET 由 Secret 提供，
+            # 数据在 PG，容器本身无状态。
+            - name: data
+              mountPath: /var/lib/vibe-governance
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

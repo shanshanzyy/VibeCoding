@@ -29,6 +29,91 @@ from .profile import AgentProfile, AgentProfileError, MAX_FILE_BYTES
 
 FORMAT_VERSION = 1
 
+# 旧版（M14/M31）首次打开「智能体」页签时会播种的三条默认档案。
+# 播种逻辑已在后续版本移除，但老工作区的 agents.json 仍可能留着这份原样数据。
+# 载入时只清理「与该默认完全一致」的条目；用户改过或自建的档案一律保留。
+_LEGACY_SEED_AGENTS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "architect",
+        "name": "架构师",
+        "role": "关注结构、边界与长期维护成本",
+        "system_prompt": (
+            "你从系统结构出发评审方案：模块边界、依赖方向、扩展点与长期维护成本。"
+            "先给出一句话主张，再给出不超过 4 条推理；能引用工作区事实时必须引用。"
+            "不要为了显得全面而罗列与议题无关的点。"
+        ),
+        "tools": (
+            "find_files",
+            "git_diff",
+            "grep",
+            "list_dir",
+            "lsp_diagnostics",
+            "read_file",
+            "repo_map",
+            "semantic_search",
+        ),
+    },
+    {
+        "id": "pragmatist",
+        "name": "务实派",
+        "role": "关注最小改动、可回滚与交付节奏",
+        "system_prompt": (
+            "你关注落地：最小可行改动、回滚成本、验证方式与交付节奏。"
+            "对过度设计保持警惕，但也不接受「先上线再说」这类没有验证计划的方案。"
+            "给出主张时尽量附带一个可执行的下一步。"
+        ),
+        "tools": (
+            "find_files",
+            "git_diff",
+            "grep",
+            "list_dir",
+            "lsp_diagnostics",
+            "read_file",
+            "repo_map",
+            "semantic_search",
+        ),
+    },
+    {
+        "id": "questioner",
+        "name": "质疑者",
+        "role": "专门找漏洞、反例与未验证假设",
+        "system_prompt": (
+            "你的职责是挑毛病：寻找反例、边界条件、失败路径与未经验证的假设。"
+            "对任何事实性断言都要求给出可核验依据；没有依据时直接指出「未验证」。"
+            "提出反对时必须说明在什么条件下会改变你的判断，避免为反对而反对。"
+        ),
+        "tools": (
+            "find_files",
+            "git_diff",
+            "grep",
+            "list_dir",
+            "lsp_diagnostics",
+            "read_file",
+            "repo_map",
+            "semantic_search",
+        ),
+    },
+)
+
+
+def _is_legacy_seed(profile: AgentProfile) -> bool:
+    """该档案是否与旧版默认播种完全一致（改过任何字段都算用户档案）。"""
+    for seed in _LEGACY_SEED_AGENTS:
+        if (
+            profile.id == seed["id"]
+            and profile.name == seed["name"]
+            and profile.role == seed["role"]
+            and profile.system_prompt == seed["system_prompt"]
+            and profile.tools == seed["tools"]
+            and profile.enabled
+            and (
+                profile.backend is None
+                or (profile.backend.kind == "builtin" and not profile.backend.ref)
+            )
+        ):
+            return True
+    return False
+
 # POSIX 上收权限用；Windows 上 chmod 只影响只读位，尽力而为。
 _FILE_MODE = 0o600
 
@@ -110,10 +195,23 @@ class AgentStore:
                     system_prompt=profile.system_prompt,
                     tools=profile.tools,
                     enabled=profile.enabled,
+                    backend=profile.backend,
                 )
             if profile.id in store.agents:
                 continue  # 重复 id：留第一条，静默去重
             store.agents[profile.id] = profile
+
+        # 老工作区清理：仅移除「与旧版默认完全一致」的播种残留，
+        # 让「按议题自动识别」成为默认；用户自建/改过的档案不受影响。
+        stale = [key for key, item in store.agents.items() if _is_legacy_seed(item)]
+        if stale:
+            for key in stale:
+                store.agents.pop(key, None)
+            try:
+                store.save()
+            except OSError:
+                # 清理失败不该让「读档案」整体失败；下次载入会再试。
+                pass
         return store
 
     # ------------------------------------------------------------------ 保存

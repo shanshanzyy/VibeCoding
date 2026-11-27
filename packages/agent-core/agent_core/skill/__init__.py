@@ -8,5 +8,24 @@ Skill 是「可沉淀、带描述、按需加载的高阶工作流」。Skill �
 from __future__ import annotations
 
 from .loader import SkillSpec, load_skills
+from .capture import (
+    build_distill_prompt,
+    delete_skill_file,
+    list_skill_files,
+    parse_skill_draft,
+    render_skill_md,
+    save_skill_file,
+    slugify,
+)
 
-__all__ = ["SkillSpec", "load_skills"]
+__all__ = [
+    "SkillSpec",
+    "load_skills",
+    "build_distill_prompt",
+    "delete_skill_file",
+    "list_skill_files",
+    "parse_skill_draft",
+    "render_skill_md",
+    "save_skill_file",
+    "slugify",
+]

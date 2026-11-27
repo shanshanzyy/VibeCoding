@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -316,7 +317,9 @@ class ExternalPreviewEnabledTests(_ExternalPreviewBase):
             self.assertNotIn("path", record)
             self.assertNotIn("query", record)
             for key, value in record.items():
-                if key in ("hash", "prev"):
+                # 哈希链字段与随机会话 ID 都是十六进制，天然可能包含任意短串；
+                # 断言的意图是"URL/query 不进审计"，不该被它们撞出假红。
+                if key in ("hash", "prev") or re.fullmatch(r"[0-9a-f]{8,}", str(value)):
                     continue
                 self.assertNotIn("secret", str(value))
                 self.assertNotIn("abc", str(value))

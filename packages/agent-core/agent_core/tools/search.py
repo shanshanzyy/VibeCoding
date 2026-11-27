@@ -25,7 +25,7 @@ from .base import (
 )
 
 
-def _iter_files(root: Path, max_files: int = 20000):
+def iter_files(root: Path, max_files: int = 20000):
     """深度优先遍历工作区，跳过忽略目录与超限文件。"""
     seen = 0
     stack = [root]
@@ -54,12 +54,23 @@ def _iter_files(root: Path, max_files: int = 20000):
         stack.extend(sorted(dirs, reverse=True))
 
 
-def _looks_binary(path: Path) -> bool:
+def looks_binary_bytes(data: bytes) -> bool:
+    """按字节判定二进制：超过扫描上限或前 2048 字节含 NUL。
+
+    远端搜索拿到的是字节而非本地路径，故把判定抽成纯函数；
+    `looks_binary()` 继续走同一份逻辑，行为与阈值一字不变。
+    """
+    if len(data) > MAX_SCAN_BYTES:
+        return True
+    return b"\x00" in data[:2048]
+
+
+def looks_binary(path: Path) -> bool:
     try:
         if path.stat().st_size > MAX_SCAN_BYTES:
             return True
         with path.open("rb") as fh:
-            return b"\x00" in fh.read(2048)
+            return looks_binary_bytes(fh.read(2048))
     except OSError:
         return True
 
@@ -91,7 +102,7 @@ def _grep(ctx: ToolContext, args: dict) -> ToolResult:
     max_results = max(1, min(int(args.get("max_results") or 50), 400))
     before = max(0, min(int(args.get("context_lines") or 0), 5))
 
-    targets = [root] if root.is_file() else list(_iter_files(root))
+    targets = [root] if root.is_file() else list(iter_files(root))
     hits: list[str] = []
     files_scanned = 0
     truncated = False
@@ -103,7 +114,7 @@ def _grep(ctx: ToolContext, args: dict) -> ToolResult:
         rel = ctx.paths.relative(path)
         if glob_filter and not fnmatch.fnmatch(rel, glob_filter) and not fnmatch.fnmatch(path.name, glob_filter):
             continue
-        if _looks_binary(path):
+        if looks_binary(path):
             continue
         files_scanned += 1
         try:
@@ -159,7 +170,7 @@ def _find_files(ctx: ToolContext, args: dict) -> ToolResult:
     else:
         found: list[Path] = []
         files_scanned = 0
-        for path in _iter_files(root):
+        for path in iter_files(root):
             files_scanned += 1
             rel = ctx.paths.relative(path)
             if fnmatch.fnmatch(path.name, pattern) or fnmatch.fnmatch(rel, pattern):

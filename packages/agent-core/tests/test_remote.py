@@ -468,6 +468,35 @@ class TransportArgvTest(unittest.TestCase):
         self.assertIsNone(_last_int("no digits"))
 
 
+class GrepFilesExitCodeTest(unittest.TestCase):
+    """`grep -rl` 的退出码口径：权限噪声不能让整次远端搜索失败。"""
+
+    def _stub(self, result: RemoteResult) -> tuple[SSHTransport, list[list[str]]]:
+        transport = SSHTransport(make_conn(), multiplex=False)
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            return result
+
+        transport.run = fake_run  # type: ignore[method-assign]
+        return transport, calls
+
+    def test_permission_noise_keeps_candidates(self) -> None:
+        # 家目录里 .local/share/Trash 等不可读目录会让 grep 退出码变成 2；
+        # 已扫到的候选必须照常返回，否则「有一处权限不足 = 搜索不可用」。
+        transport, calls = self._stub(
+            RemoteResult(2, "/home/dev/a.py\n", "grep: /home/dev/x: 权限不够\n", 0.01)
+        )
+        self.assertEqual(transport.grep_files("import", path="/home/dev"), ["/home/dev/a.py"])
+        self.assertIn("-s", calls[0])
+
+    def test_other_nonzero_still_raises(self) -> None:
+        transport, _ = self._stub(RemoteResult(3, "", "boom\n", 0.01))
+        with self.assertRaises(RemoteError):
+            transport.grep_files("import", path="/home/dev")
+
+
 # --------------------------------------------------------------------------- #
 # 内存版远端文件系统
 # --------------------------------------------------------------------------- #
@@ -530,7 +559,8 @@ class FakeTransport:
         return RemoteResult(0, "\n".join(hits), "", 0.01)
 
     def run(self, argv: list[str], *, cwd: str | None = None,
-            timeout: int | None = None, stdin_bytes: bytes | None = None) -> RemoteResult:
+            timeout: int | None = None, stdin_bytes: bytes | None = None,
+            kill_tree: bool = False) -> RemoteResult:
         return RemoteResult(0, "ok", "", 0.01)
 
 

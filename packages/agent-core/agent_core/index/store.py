@@ -108,7 +108,7 @@ class SearchIndex:
     ) -> "SearchIndex":
         # 延迟导入：既避免与 tools 包初始化形成环，也让「只想用词法索引」的
         # 调用方不必连带加载整个工具系统。
-        from ..tools.search import _iter_files
+        from ..tools.search import iter_files
 
         index = cls(
             root=root,
@@ -120,7 +120,7 @@ class SearchIndex:
         rel_of = rel_of or (lambda path: path.relative_to(root).as_posix())
         max_files = max(1, max_files)
 
-        for path in _iter_files(root, max_files=max_files):
+        for path in iter_files(root, max_files=max_files):
             index._ingest(rel_of(path), path)
 
         index.graph = DepGraph.build(index.files, index.imports_by_file)
@@ -170,7 +170,7 @@ class SearchIndex:
         build 与 update 共用它，保证「全量」与「增量」走的是同一条切块/解析
         路径 —— 这是两者结果等价的前提。
         """
-        from ..tools.search import _looks_binary
+        from ..tools.search import looks_binary
         from ..tools.symbols import scan_file, supports
 
         # 幂等：同一个 rel 已经在索引里就先摘掉再收。
@@ -179,7 +179,7 @@ class SearchIndex:
         # 文件出现两次，其中一份还是过期内容。
         if rel in self._file_chunks:
             self._drop_file(rel)
-        if _looks_binary(path):
+        if looks_binary(path):
             self.skipped_binary += 1
             return False
         try:
@@ -276,11 +276,11 @@ def _signature(root: Path, max_files: int) -> tuple[int, int]:
     而这几步才是耗时的部分。用 mtime 而不是内容哈希，是因为后者必须读全文，
     那就等于没缓存。
     """
-    from ..tools.search import _iter_files
+    from ..tools.search import iter_files
 
     count = 0
     newest = 0
-    for path in _iter_files(root, max_files=max_files):
+    for path in iter_files(root, max_files=max_files):
         count += 1
         try:
             mtime = path.stat().st_mtime_ns

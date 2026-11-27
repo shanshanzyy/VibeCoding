@@ -213,5 +213,89 @@ class PromptSectionTests(unittest.TestCase):
         self.assertNotIn("可用工作流", agent._base_system_prompt)
 
 
+class CaptureTests(unittest.TestCase):
+    """对话固化为 Skill（M36-A）：蒸馏解析 / 落盘 / 列表 / 删除。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_slugify_keeps_unicode_letters(self) -> None:
+        from agent_core.skill.capture import slugify
+
+        # 中文技能名不能被全 ASCII 化塌成同一个 skill 目录
+        self.assertNotEqual(slugify("为Python补类型"), slugify("修复登录跳转"))
+        self.assertEqual(slugify("Hello World!"), "hello-world")
+        self.assertEqual(slugify("  "), "skill")
+        self.assertNotIn("/", slugify("a/b:c..d"))
+        self.assertNotIn("..", slugify("../escape"))
+
+    def test_render_and_parse_roundtrip(self) -> None:
+        from agent_core.skill.capture import parse_skill_draft, render_skill_md
+
+        text = render_skill_md("补类型注解", "需要补全类型时", "## 步骤\n1. 读文件")
+        draft = parse_skill_draft(text)
+        self.assertEqual(draft["name"], "补类型注解")
+        self.assertEqual(draft["description"], "需要补全类型时")
+        self.assertIn("读文件", draft["body"])
+
+    def test_parse_strips_code_fence(self) -> None:
+        from agent_core.skill.capture import parse_skill_draft
+
+        wrapped = "```markdown\n---\nname: X\ndescription: Y\n---\nbody here\n```"
+        draft = parse_skill_draft(wrapped)
+        self.assertEqual(draft["name"], "X")
+        self.assertIn("body here", draft["body"])
+
+    def test_parse_falls_back_when_no_front_matter(self) -> None:
+        from agent_core.skill.capture import parse_skill_draft
+
+        draft = parse_skill_draft("只有一段正文，没有任何结构。", fallback_name="临时技能")
+        self.assertEqual(draft["name"], "临时技能")
+        self.assertIn("正文", draft["body"])
+
+    def test_save_writes_and_lists_independent_of_enabled(self) -> None:
+        from agent_core.skill.capture import list_skill_files, save_skill_file
+
+        item = save_skill_file(self.root, "测试技能", "描述", "## 步骤\n1. 做A")
+        self.assertTrue((self.root / item["slug"] / "SKILL.md").is_file())
+        listed = list_skill_files(self.root)
+        self.assertEqual([it["name"] for it in listed], ["测试技能"])
+        self.assertEqual(listed[0]["description"], "描述")
+
+    def test_save_rejects_duplicate_unless_overwrite(self) -> None:
+        from agent_core.skill.capture import save_skill_file
+
+        save_skill_file(self.root, "同名", "d1", "b1")
+        with self.assertRaises(ValueError):
+            save_skill_file(self.root, "同名", "d2", "b2")
+        again = save_skill_file(self.root, "同名", "d2", "b2", overwrite=True)
+        self.assertTrue(again["bytes"] > 0)
+
+    def test_save_rejects_empty_name_or_body(self) -> None:
+        from agent_core.skill.capture import save_skill_file
+
+        with self.assertRaises(ValueError):
+            save_skill_file(self.root, "", "d", "b")
+        with self.assertRaises(ValueError):
+            save_skill_file(self.root, "n", "d", "   ")
+
+    def test_delete_removes_skill(self) -> None:
+        from agent_core.skill.capture import delete_skill_file, list_skill_files, save_skill_file
+
+        save_skill_file(self.root, "待删技能", "d", "b")
+        self.assertTrue(delete_skill_file(self.root, "待删技能"))
+        self.assertEqual(list_skill_files(self.root), [])
+        self.assertFalse(delete_skill_file(self.root, "待删技能"))
+
+    def test_list_empty_dir_is_empty(self) -> None:
+        from agent_core.skill.capture import list_skill_files
+
+        self.assertEqual(list_skill_files(self.root / "missing"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

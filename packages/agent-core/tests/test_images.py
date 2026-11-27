@@ -127,6 +127,43 @@ class LoadImageRejectTests(ImageHarness):
         )
 
 
+# ------------------------------------------------ ⑤ 普通附件（文件，不是图片）
+class UploadFileTests(ImageHarness):
+    """输入框的普通文件附件：落 `.vibe/uploads/`，返回 `file` 引用。
+
+    与图片同一纪律：用户本人动作、不走审批、审计只记元数据；区别是正文作为
+    文本走既有引用通道，因此二进制会被当场拒绝，而不是塞进上下文变成乱码。
+    """
+
+    def test_text_file_becomes_file_ref(self) -> None:
+        session = self._session()
+        body = "本周完成：上传入口".encode()
+        result = session.upload_file("周报.md", _b64(body))
+        self.assertEqual(result["ref"]["type"], "file")
+        self.assertTrue(result["ref"]["value"].startswith(".vibe/uploads/"))
+        self.assertEqual(
+            (self.ws / result["ref"]["value"]).read_text(encoding="utf-8"),
+            "本周完成：上传入口",
+        )
+        self.assertEqual(result["bytes"], len(body))
+        self.assertEqual(len(result["digest"]), 16)
+
+    def test_same_name_does_not_overwrite(self) -> None:
+        session = self._session()
+        first = session.upload_file("a.txt", _b64(b"one"))
+        second = session.upload_file("a.txt", _b64(b"two"))
+        self.assertNotEqual(first["ref"]["value"], second["ref"]["value"])
+        self.assertEqual((self.ws / first["ref"]["value"]).read_text(), "one")
+        self.assertEqual((self.ws / second["ref"]["value"]).read_text(), "two")
+
+    def test_binary_and_empty_rejected(self) -> None:
+        session = self._session()
+        with self.assertRaises(ValueError):
+            session.upload_file("a.bin", _b64(b"\x00\x01\x02"))
+        with self.assertRaises(ValueError):
+            session.upload_file("a.txt", "")
+
+
 # ---------------------------------------------------------------- ③ parts 形状
 class PartShapeTests(ImageHarness):
     def test_png_becomes_data_url(self) -> None:

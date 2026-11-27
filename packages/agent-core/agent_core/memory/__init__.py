@@ -11,6 +11,7 @@ from .store import (
     MemoryRecord,
     MemoryStore,
     default_memory_db_path,
+    project_key_for,
 )
 
 __all__ = [
@@ -21,4 +22,5 @@ __all__ = [
     "MemoryRecord",
     "MemoryStore",
     "default_memory_db_path",
+    "project_key_for",
 ]

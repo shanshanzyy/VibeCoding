@@ -214,6 +214,15 @@ def _kill_tree(pid: int, proc: Any = None) -> None:
         time.sleep(0.1)
 
 
+def kill_tree(pid: int, proc: Any = None) -> None:
+    """公开的进程树回收口径（M17 调试器复用）。
+
+    调试适配器会再拉起被调试程序 —— 停调试时要收掉的是**两棵**树。
+    这里不复制一份 taskkill / killpg 逻辑，避免两处口径漂移。
+    """
+    _kill_tree(pid, proc)
+
+
 def _default_spawn() -> Callable[..., Any]:
     if os.name == "nt":
         from . import pty_windows

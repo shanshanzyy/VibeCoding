@@ -414,14 +414,22 @@ class AuditService:
             # 不给团队聚合就退化成自己的维度，避免普通开发者拿到全公司概览
             team_id = actor.team_ids[0] if actor.team_ids else ""
         rows = self.store.audit_summary(team_id=team_id, since=since)
+        by_type = [
+            {"type": str(r.get("event_type") or ""), "count": int(r.get("n") or 0)}
+            for r in rows
+        ]
+        # 代码审查聚合单独拎出来：概览卡片要「近 N 天审查了几次、抓到几个严重问题」，
+        # 让前端自己在 132 类里找 review.run 既不直观，也容易把口径写散。
+        review_row = next((r for r in rows if str(r.get("event_type") or "") == "review.run"), None)
         return {
             "teamId": team_id,
             "since": since,
-            "byType": [
-                {"type": str(r.get("event_type") or ""), "count": int(r.get("n") or 0)}
-                for r in rows
-            ],
-            "total": sum(int(r.get("n") or 0) for r in rows),
+            "byType": by_type,
+            "total": sum(item["count"] for item in by_type),
+            "review": {
+                "runs": int(review_row.get("n") or 0) if review_row else 0,
+                "severityHigh": int(review_row.get("severity_high") or 0) if review_row else 0,
+            },
         }
 
     def verify(self, *, actor, device_id: str = "") -> dict[str, Any]:

@@ -173,6 +173,21 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "paths_digest": "digest",
         "checkpoint_id": "str",
     },
+    # 冲突解决（M21）：只收块数、取舍计数、检查点与布尔结果；正文不出机。
+    "git.conflict.resolve": {
+        "path_digest": "digest",
+        "blocks": "int",
+        "ours": "int",
+        "theirs": "int",
+        "both": "int",
+        "checkpoint_id": "str",
+        "ok": "bool",
+    },
+    "git.conflict.stage": {
+        "path_digest": "digest",
+        "markers": "int",
+        "ok": "bool",
+    },
     # 逐条回退（P3）：只收「删了几条消息、首末 seq、对应检查点、文件动作计数」，
     # 消息正文与文件正文一个字符都不出机（ADR-006）。
     "rollback.truncate": {
@@ -280,6 +295,19 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "added": "int",
         "removed": "int",
     },
+    "edit.completion.preview": {
+        "path": "path",
+        "line": "int",
+        "char": "int",
+        "edits": "int",
+        "files": "int",
+    },
+    "edit.completion.apply": {
+        "files": "int",
+        "added": "int",
+        "removed": "int",
+        "ok": "bool",
+    },
     "edit.save": {
         "path": "path",
         "strategy": "str",
@@ -287,6 +315,8 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "removed": "int",
         "chars": "int",
     },
+    "fs.create": {"path": "path", "kind": "str"},
+    "fs.delete": {"path": "path", "kind": "str", "recursive": "bool"},
     # 多文件原子事务（P1-8）：一次把多个文件「同生共死」地落盘。
     # 只收计数与结果标志 —— 各文件的 diff 正文只进审批预览，不进审计（ADR-006）。
     "edit.transaction": {
@@ -307,6 +337,15 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "stderr_bytes": "int",
         "command_digest": "digest",
         "command_chars": "int",
+    },
+    # 远端执行（M35-A5）：run_command / 自动验证 / 测试闭环在远端工作区执行时
+    # 的统一元数据。argv 原文只留本机，这里只收指纹；输出只记字符数。
+    "remote.exec": {
+        "argv_digest": "digest",
+        "executable": "str",
+        "exit": "int",
+        "elapsed_ms": "int",
+        "output_chars": "int",
     },
     # 语言服务器（E）。诊断与定义跳转是纯只读；重命名会落盘，所以照旧记一条。
     # 新标识符名客户端已只存指纹与长度（`new_name_digest` / `new_name_chars`），
@@ -334,6 +373,45 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "added": "int",
         "removed": "int",
         "strategy": "str",
+    },
+    # 代码操作（M19）：标题来自语言服务器（外部文本），本地只上传指纹与长度；
+    # 落盘结果与重命名同形，strategy 恒为 lsp-code-action。
+    "lsp.action.preview": {
+        "path": "path",
+        "line": "int",
+        "char": "int",
+        "files": "int",
+        "edits": "int",
+        "action_digest": "digest",
+        "action_chars": "int",
+    },
+    "lsp.action.apply": {
+        "path": "path",
+        "edits": "int",
+        "added": "int",
+        "removed": "int",
+        "strategy": "str",
+    },
+    # 诊断与自愈（M20）：只收计数与耗时；诊断包正文、检查详情、修复详情
+    # 一律不上传（ADR-006）。
+    "diagnostics.export": {
+        "sections": "int",
+        "chars": "int",
+        "audit_entries": "int",
+        "log_lines": "int",
+    },
+    "diagnostics.selfcheck": {
+        "checks": "int",
+        "passed": "int",
+        "warned": "int",
+        "failed": "int",
+        "ms": "int",
+    },
+    "diagnostics.repair": {
+        "actions": "int",
+        "ok": "int",
+        "failed": "int",
+        "ms": "int",
     },
     # 计划视图（P2-12）：人手动标注某一步的状态。计划**正文**（步骤文本）只留本机，
     # 这里只收「标注了哪一步、标成什么、计划共几步」—— 短标识与枚举不含源码。
@@ -423,6 +501,12 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "ext": "str",
         "digest": "digest",
     },
+    # 普通附件上传：只收元数据 —— 字节数、扩展名、内容摘要；附件正文在本地。
+    "file.upload": {
+        "bytes": "int",
+        "ext": "str",
+        "digest": "digest",
+    },
     # 网页自检（O/P1-11）：截图与基线比对 / 设基线。只收摘要与比率 ——
     # URL 只收指纹（url_digest）、差异只收千分比整数；**截图内容一个字节都不收**。
     "visual.check": {
@@ -497,12 +581,38 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "chars": "int",
     },
     "multiagent.stop": {"discussion_id": "str", "rounds": "int"},
+    # 外部发言后端（M34-B）：只收条目数；命令与参数属于本机执行面，不上传。
+    "multiagent.backend.save": {"count": "int"},
     # 通用协作执行（M15）。只收项目/任务归属 id 与状态枚举；
     # 目标描述、子任务说明与产出正文不出机（ADR-006）。
     "collaboration.state": {
         "project_id": "str",
         "task_id": "str",
         "state": "str",
+    },
+    # 成果落盘 / 撤回（M33-A + P1）：只收归属、状态枚举、策略、文件数与验证结论；
+    # 目标路径、文件内容与失败原因文本不出机（ADR-006）。
+    "collaboration.apply": {
+        "project_id": "str",
+        "record_id": "str",
+        "strategy": "str",
+        "status": "str",
+        "applied": "int",
+        "skipped": "int",
+        "verify_status": "str",
+        "verify_exit": "int",
+    },
+    "collaboration.rollback": {
+        "project_id": "str",
+        "record_id": "str",
+        "status": "str",
+        "files": "int",
+    },
+    # 应用记录清理（M35-H1）：只收条数与保留期；路径与内容不出机（ADR-006）。
+    "collaboration.cleanup": {
+        "records": "int",
+        "skipped": "int",
+        "retention_days": "int",
     },
     # 上下文裁剪（C4）。只收「压掉了几条」与「摘要多长」——
     # 摘要**正文**必然引述对话里的约束、路径与命令原文，属于 ADR-006 的正文类，
@@ -515,6 +625,19 @@ _SCHEMA: dict[str, dict[str, str]] = {
     # 写入一条记忆。只收来源 scope、字符数与内容指纹；
     # 记忆**正文**必然引述用户偏好与项目事实，属于正文类，只留本机。
     "memory.add": {"scope": "str", "chars": "int", "digest": "digest"},
+    "memory.update": {"id": "int", "scope": "str", "chars": "int", "digest": "digest"},
+    "memory.delete": {"id": "int", "removed": "bool"},
+    "memory.settings": {"auto_write": "bool"},
+    "refs.web": {"host": "digest", "bytes": "int", "ok": "bool", "reason": "str"},
+    "connector.notify": {
+        "kind": "str",
+        "ok": "bool",
+        "reason": "str",
+        "chars": "int",
+        "host": "digest",
+    },
+    "approval.mode": {"auto": "bool"},
+    "preview.resolve": {"path": "path", "method": "str", "ok": "bool", "line": "int"},
     # 每轮任务注入记忆段。只收注入条数与总字符数，**不记正文**。
     "memory.inject": {"count": "int", "chars": "int"},
     # Skill / 斜杠命令（M9-A）：展开一个工作流的元数据。正文不出机（ADR-006），
@@ -583,8 +706,8 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "arguments_digest": "digest",
     },
     "approval.denied_by_policy": {"tool": "str", "reason": "str"},
-    "approval.no_ui": {"tool": "str", "decision": "str"},
     "approval.timeout": {"tool": "str", "timeout_s": "int"},
+    "approval.interrupted": {"tool": "str", "decision": "str"},
     # 草稿预览（P1-2）：审批期渲染「改动后效果」，正文不落盘、不出机（ADR-006）。
     # token 由客户端生成（一次性短标识），服务端只按 digest 形态收。
     "preview.draft": {
@@ -668,6 +791,22 @@ _SCHEMA: dict[str, dict[str, str]] = {
         "seq": "int",
     },
     "release.revoke": {"releaseId": "str", "revoked": "bool"},
+    # --- 治理面任务下发 ---
+    # **服务端自产**：治理面登记任务、客户端领取、回报结果、取消。
+    # 只收 id / 设备 / 状态与耗时；prompt 正文与 summary/error 摘要一律不落审计。
+    "client.task.created": {
+        "taskId": "str",
+        "deviceId": "str",
+        "ttlSeconds": "int",
+    },
+    "client.task.claimed": {"taskId": "str", "deviceId": "str", "ms": "int"},
+    "client.task.finished": {
+        "taskId": "str",
+        "deviceId": "str",
+        "state": "str",
+        "ms": "int",
+    },
+    "client.task.cancelled": {"taskId": "str", "deviceId": "str"},
     # --- 客户端自动更新（M9）---
     # 客户端自产（内核 update/service.py）。字段名以客户端词汇表的上传名为准：
     # 本机字段叫 `source`，上传前被 vocabulary 改名 `origin` —— `source` 在
@@ -695,6 +834,66 @@ _SCHEMA: dict[str, dict[str, str]] = {
     "update.verify_failed": {"origin": "str", "kind": "str"},
     "update.applied": {"version": "str"},
     "update.apply_rejected": {"reason": "str"},
+    # --- 调试器（M17 / ADR-044）---
+    # 一次调试会话的启停元数据。**变量值、源码正文、调试输出正文**一律不出机
+    #（ADR-006）；session_id 在 `_COMMON_FIELDS` 里已是合法键，这里显式列出
+    # 也只是让契约自解释。
+    "debug.session": {
+        "session_id": "str",
+        "adapter": "str",
+        "action": "str",
+        "reason": "str",
+        "ms": "int",
+    },
+    # --- 扩展目录（M17 / ADR-045）---
+    # 一次扩展安装 / 移除 / 启停。只收 id、动作枚举、来源枚举、指纹与启用位；
+    # 扩展声明的命令与参数只落本机 mcp.json（ADR-006）。
+    # 客户端本地字段叫 source，上传前改名 origin：`source` 在 DENIED_KEYS 里。
+    "extension.change": {
+        "id": "str",
+        "action": "str",
+        "origin": "str",
+        "fingerprint": "digest",
+        "enabled": "bool",
+    },
+    # --- 本地分发（M35-C）---
+    # 一次导出 / 导入。只收包类型、条目数、包指纹、签名位、结果、来源与短原因码；
+    # 包内文件名、本地路径与包正文一律不出机（ADR-006）。
+    "distribution.export": {
+        "kind": "str",
+        "count": "int",
+        "fingerprint": "digest",
+        "signed": "bool",
+        "ok": "bool",
+        "origin": "str",
+    },
+    "distribution.import": {
+        "kind": "str",
+        "count": "int",
+        "fingerprint": "digest",
+        "signed": "bool",
+        "ok": "bool",
+        "origin": "str",
+        "reason": "str",
+    },
+    # Spec 驱动开发（M35-D）：只收 slug、指纹、条目数与三态计数；
+    # 规格正文、验收文案、文件路径与命令原文一律不出机（ADR-006）。
+    "spec.write": {
+        "slug": "str",
+        "digest": "digest",
+        "items": "int",
+        "overwrite": "bool",
+        "ok": "bool",
+    },
+    "spec.verify": {
+        "slug": "str",
+        "digest": "digest",
+        "status": "str",
+        "passed": "int",
+        "failed": "int",
+        "skipped": "int",
+        "evidence_count": "int",
+    },
 }
 
 # 允许的通用字段（任何事件都可以带）。只放「无内容风险」的定位信息。
@@ -861,6 +1060,18 @@ def redaction_stats(events: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             rejected.append({"index": index, "reason": verdict.reason})
     return {"accepted": accepted, "rejected": rejected}
+
+
+# 服务端自产、不期望客户端上报的事件类型。词表三处同步检查（M35-H5）与
+# 跨端测试共用这一份清单：只在这里登记一次，别的文件不再各写一遍。
+SERVER_EMITTED_EVENTS = frozenset({
+    "gateway.request", "gateway.response", "gateway.denied",
+    "policy.fetch", "policy.rejected",
+    "web.search_relay",   # 搜索中转（M7）：服务端自己产生，无客户端调用点
+    "release.publish", "release.revoke",   # 客户端发布（M9）：控制台/CLI 自产
+    "client.task.created", "client.task.claimed",
+    "client.task.finished", "client.task.cancelled",   # 任务下发：服务端自产
+})
 
 
 def known_event_types() -> list[str]:

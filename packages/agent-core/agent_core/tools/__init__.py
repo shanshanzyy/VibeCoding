@@ -1,5 +1,6 @@
 """工具系统。build_default_registry() 是唯一需要 Agent 知道的入口。"""
 
+from .artifacts import ARTIFACT_WRITE_SPEC
 from .base import (
     DEFAULT_IGNORED_DIRS,
     ChangeRecord,
@@ -28,11 +29,13 @@ from .search import FIND_FILES_SPEC, GREP_SPEC
 from .semantic import SEMANTIC_SEARCH_SPEC
 from .shell import RUN_COMMAND_SPEC
 from .skill import RUN_SKILL_SPEC
+from .spec import SPEC_TASKS_SPEC, SPEC_WRITE_SPEC
 from .task import TASK_SPEC
 from .test_loop import TEST_LOOP_SPEC
 from .web import WEB_FETCH_SPEC, WEB_SEARCH_SPEC
 
 __all__ = [
+    "ARTIFACT_WRITE_SPEC",
     "DEFAULT_IGNORED_DIRS",
     "EDIT_FILES_SPEC",
     "EDIT_FILE_SPEC",
@@ -49,6 +52,8 @@ __all__ = [
     "RUN_COMMAND_SPEC",
     "RUN_SKILL_SPEC",
     "SEMANTIC_SEARCH_SPEC",
+    "SPEC_TASKS_SPEC",
+    "SPEC_WRITE_SPEC",
     "TASK_SPEC",
     "TEST_LOOP_SPEC",
     "UPDATE_PLAN_SPEC",
@@ -83,6 +88,8 @@ def build_default_registry(
     test_loop: bool = False,
     review: bool = False,
     remote: bool = False,
+    spec: bool = False,
+    artifacts: bool = False,
     audit: object | None = None,
 ) -> ToolRegistry:
     """注册全部工具。
@@ -131,6 +138,11 @@ def build_default_registry(
     （`VIBE_REVIEW=0`，默认）时工具列表与行为与未实现前逐字节一致。
     `review_changes` 恒 **SAFE**（只读：不改盘、不执行、不派子 Agent），且**不进
     build_readonly_registry** —— 子 Agent 不承担「提交前自审」这一父级职责。
+
+    `spec`（M35-D）同样是**条件注册**：只在 Spec 驱动开发启用时才注册 —— 关掉
+    （`VIBE_SPEC=0`，默认）时工具列表与行为与未实现前逐字节一致。
+    `spec_write` 恒 **REVIEW**（写盘走审批），`spec_tasks` 恒 **SAFE**（只读转换），
+    且都**不进** build_readonly_registry —— 子 Agent 不得写 spec。
 
     `remote`（M10）同样是**条件注册**：只在远程设备能力启用时才注册 —— 关掉
     （`VIBE_REMOTE=0`，默认）时工具列表与行为与未实现前逐字节一致。
@@ -194,6 +206,17 @@ def build_default_registry(
         # 未启用时列表逐字节不变。**不进** build_readonly_registry() ——
         # 子 Agent 不承担「提交前自审」这一父级职责。
         specs.append(REVIEW_CHANGES_SPEC)
+    if spec:
+        # Spec 驱动开发（M35-D）：spec_write 恒 REVIEW（写盘走审批），
+        # spec_tasks 恒 SAFE（只读转换）；未启用时工具清单逐字节不变。
+        # **不进** build_readonly_registry() —— 子 Agent 不得写 spec。
+        specs.append(SPEC_WRITE_SPEC)
+        specs.append(SPEC_TASKS_SPEC)
+    if artifacts:
+        # 办公产物（M35-G）：恒 REVIEW（写盘走审批，复用 write_file 管线）；
+        # 未启用时工具清单与 __all__ 逐字节不变。
+        # **不进** build_readonly_registry() —— 子 Agent 不得写产物。
+        specs.append(ARTIFACT_WRITE_SPEC)
     if remote:
         # 远程设备（M10）：注册顺序即使用顺序 —— 先看有哪些机器、再读、
         # 最后才是改与跑。写/执行类恒 REVIEW，只读类恒 SAFE（grep 除外）。

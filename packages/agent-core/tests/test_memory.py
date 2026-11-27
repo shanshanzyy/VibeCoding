@@ -127,6 +127,116 @@ class MemoryStoreTests(_Harness):
         self.assertEqual(len(store.search("pytest", limit=2)), 2)
         self.assertEqual(store.search("pytest", limit=0), [])
 
+    def test_near_duplicate_is_merged_not_added(self) -> None:
+        """同一句偏好反复记住时只留一条（Jaccard ≥ 0.85 合并）。"""
+        store = self._store()
+        first = store.add("本仓库使用 pytest 运行测试", tags=["test"])
+        second = store.add("本仓库使用 pytest 运行测试。", tags=["python"])
+        self.assertEqual(store.count(), 1)
+        self.assertEqual(second.id, first.id)
+        self.assertEqual(set(second.tags), {"test", "python"})
+
+    def test_project_scope_is_isolated_by_workspace(self) -> None:
+        """project 作用域按工作区键隔离：别的仓库既看不到、也搜不到。"""
+        a = self._store("shared.db", project_key="aaa")
+        b = self._store("shared.db", project_key="bbb")
+        a.add("本仓库用 pnpm 跑脚本", scope="project")
+        a.add("本仓库用 pnpm 跑脚本，锁文件是 pnpm-lock.yaml", scope="project")
+
+        self.assertEqual(len(a.list(scope="project")), 2)
+        self.assertEqual(b.list(scope="project"), [])
+        self.assertEqual(b.list(), [], "「全部」视图也不能泄露其它工作区的 project 记忆")
+        self.assertTrue(a.search("pnpm"))
+        self.assertEqual(b.search("pnpm"), [], "其它工作区的 project 记忆不可见")
+
+
+class QoderStoreTests(_Harness):
+    """Qoder 化改造：agent 绑定工作区、updated_at/project_name、管理面聚合。"""
+
+    def test_agent_memory_bound_to_workspace(self) -> None:
+        """模型提议（agent）记忆归入当前工作区：别的仓库看不到、搜不到。"""
+        a = self._store("shared.db", project_key="aaa", project_name="repo-a")
+        b = self._store("shared.db", project_key="bbb")
+        rec = a.add("本仓库用 pytest 跑测试", scope="agent")
+        self.assertEqual(rec.project, "aaa")
+        self.assertEqual(rec.project_name, "repo-a")
+        self.assertEqual(b.list(), [], "其它工作区的 agent 记忆不可见")
+        self.assertEqual(b.search("pytest"), [], "其它工作区的 agent 记忆不可注入")
+        self.assertEqual(len(a.list()), 1)
+        self.assertEqual(len(a.list(scope="agent")), 1)
+
+    def test_user_memory_stays_global(self) -> None:
+        a = self._store("shared.db", project_key="aaa")
+        b = self._store("shared.db", project_key="bbb")
+        rec = a.add("提交信息用中文", scope="user")
+        self.assertEqual(rec.project, "")
+        self.assertEqual(len(b.list()), 1, "user 记忆跨工作区可见")
+        self.assertTrue(b.search("提交信息"))
+
+    def test_updated_at_and_project_name(self) -> None:
+        store = self._store(project_key="k1", project_name="无人机")
+        rec = store.add("本仓库用 pnpm", scope="project")
+        self.assertEqual(rec.updated_at, rec.created_at)
+        self.assertEqual(rec.project_name, "无人机")
+        edited = store.update(rec.id, text="本仓库用 pnpm 装依赖")
+        assert edited is not None
+        self.assertTrue(edited.updated_at)
+        merged = store.add("本仓库用 pnpm 装依赖。", scope="project")
+        self.assertEqual(merged.id, rec.id, "近似重复应合并")
+        self.assertTrue(merged.updated_at)
+        d = merged.to_dict()
+        self.assertIn("updatedAt", d)
+        self.assertIn("projectName", d)
+
+    def test_group_summary_and_admin_list(self) -> None:
+        a = self._store("shared.db", project_key="aaa", project_name="alpha")
+        b = self._store("shared.db", project_key="bbb", project_name="beta")
+        a.add("全局偏好", scope="user")
+        a.add("alpha 用 pytest", scope="agent")
+        b.add("beta 用 pnpm", scope="project")
+        # 管理面跨工作区：a 能看到 b 的卡（只有聚合，没有正文）。
+        summary = a.group_summary()
+        self.assertEqual(summary["global"]["count"], 1)
+        keys = {p["key"]: p for p in summary["projects"]}
+        self.assertIn("aaa", keys)
+        self.assertIn("bbb", keys)
+        self.assertEqual(keys["aaa"]["name"], "alpha")
+        self.assertEqual(keys["aaa"]["count"], 1)
+        self.assertEqual(keys["bbb"]["count"], 1)
+        # admin_list：None → 全局；key → 该工作区的 project/agent 条目。
+        self.assertEqual([r.text for r in a.admin_list(None)], ["全局偏好"])
+        self.assertEqual([r.text for r in a.admin_list("bbb")], ["beta 用 pnpm"])
+        self.assertEqual([r.text for r in a.admin_list("aaa")], ["alpha 用 pytest"])
+
+    def test_old_schema_migrated(self) -> None:
+        """老库（无 updated_at/project_name 列）打开即迁移，历史行回填 created_at。"""
+        import sqlite3
+
+        db = self.ws / "legacy.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE memories ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " scope TEXT NOT NULL DEFAULT 'user',"
+            " project TEXT NOT NULL DEFAULT '',"
+            " text TEXT NOT NULL,"
+            " tags TEXT NOT NULL DEFAULT '',"
+            " hits INTEGER NOT NULL DEFAULT 0,"
+            " created_at TEXT NOT NULL,"
+            " source_digest TEXT NOT NULL DEFAULT '')"
+        )
+        conn.execute(
+            "INSERT INTO memories (scope, text, created_at)"
+            " VALUES ('user', '老记忆', '2026-01-01T00:00:00')"
+        )
+        conn.commit()
+        conn.close()
+        store = self._store("legacy.db")
+        rows = store.list()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].updated_at, "2026-01-01T00:00:00", "迁移应回填 created_at")
+        self.assertEqual(rows[0].project_name, "")
+
 
 class RememberToolTests(_Harness):
     def test_remember_requires_review(self) -> None:
@@ -161,6 +271,17 @@ class RememberToolTests(_Harness):
         result = registry.execute(ctx, REMEMBER, {"text": "随便记点什么"})
         self.assertFalse(result.ok)
         self.assertIn("未启用", result.content)
+
+    def test_remember_blocked_when_project_disabled(self) -> None:
+        """Qoder 式项目记忆开关关闭时，remember 明确拒绝而不是静默成功。"""
+        store = self._store()
+        ctx, _ = self._ctx(store)
+        ctx.memory_project_enabled = False
+        registry = build_default_registry(memory=True)
+        result = registry.execute(ctx, REMEMBER, {"text": "本仓库用 pytest 跑测试"})
+        self.assertFalse(result.ok)
+        self.assertIn("项目记忆已停用", result.content)
+        self.assertEqual(store.count(), 0)
 
 
 class AgentMemoryTests(_Harness):
@@ -202,6 +323,19 @@ class AgentMemoryTests(_Harness):
         self.assertEqual(events[0]["count"], 2)
         self.assertNotIn("text", events[0])
 
+    def test_injection_respects_token_budget(self) -> None:
+        """C：条数没超但 token 预算超了时，后面的记忆不注入。"""
+        store = self._store()
+        store.add("pytest 长" + "长" * 200)
+        store.add("pytest 短")
+        agent = self._agent(
+            ["完成"], store, memory_inject_limit=5, memory_inject_tokens=20
+        )
+        agent.run("pytest 长")
+        content = agent.messages[0]["content"]
+        self.assertIn("长", content, "首条即使超预算也保留，否则等于完全不注入")
+        self.assertNotIn("pytest 短", content, "预算用完后必须停止追加")
+
     def test_reset_restores_base_prompt(self) -> None:
         store = self._store()
         store.add("本仓库用 pytest 跑测试")
@@ -221,6 +355,34 @@ class AgentMemoryTests(_Harness):
         agent.run("pytest 怎么配")
         self.assertNotIn("## 记忆", agent.messages[0]["content"])
         self.assertFalse(db.exists(), "关闭记忆时不应创建记忆库文件")
+
+    def test_global_switch_blocks_user_injection(self) -> None:
+        """全局记忆开关关闭：user 记忆不注入，但 project 记忆照常。"""
+        store = self._store(project_key="ws1")
+        store.add("提交信息统一用中文", scope="user")
+        store.add("本仓库用 pytest 跑测试", scope="project")
+        agent = self._agent(["完成"], store, memory_global_enabled=False)
+        agent.run("pytest 提交信息")
+        content = agent.messages[0]["content"]
+        self.assertIn("## 记忆", content)
+        self.assertIn("pytest", content)
+        section = content.split("## 记忆", 1)[1]
+        self.assertNotIn("提交信息统一用中文", section)
+
+    def test_project_switch_blocks_workspace_injection(self) -> None:
+        """项目记忆开关关闭：project/agent 记忆不注入，user 记忆照常。"""
+        store = self._store(project_key="ws1")
+        store.add("提交信息统一用中文", scope="user")
+        store.add("本仓库用 pytest 跑测试", scope="project")
+        store.add("本仓库用 ruff 格式化", scope="agent")
+        agent = self._agent(["完成"], store, memory_project_enabled=False)
+        agent.run("pytest ruff 提交信息")
+        content = agent.messages[0]["content"]
+        self.assertIn("## 记忆", content)
+        section = content.split("## 记忆", 1)[1]
+        self.assertIn("提交信息统一用中文", section)
+        self.assertNotIn("pytest 跑测试", section)
+        self.assertNotIn("ruff 格式化", section)
 
 
 if __name__ == "__main__":

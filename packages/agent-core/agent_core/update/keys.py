@@ -16,10 +16,12 @@
 公钥来源有三条，优先级从高到低：
 
   1. `VIBE_UPDATE_PUBKEY`（显式覆盖）—— 自签内网镜像场景，需显式设置并记审计；
-  2. `BUILTIN_PUBKEY`（构建期内置）—— 发行版由打包脚本写入本常量；
-  3. 都没有 → **不具备可信公钥**，验签一律失败（fail-closed）。
+  2. `_builtin.PUBKEY`（构建期内置）—— 打包脚本 `build_desktop.py --update-pubkey`
+     在打包前生成该模块；它不入库，仓库里不存在；
+  3. `BUILTIN_PUBKEY`（源码常量）—— 手工兜底，默认 None；
+  4. 都没有 → **不具备可信公钥**，验签一律失败（fail-closed）。
 
-第 3 条是刻意的：没有公钥时「验不过」而不是「跳过验签」。
+第 4 条是刻意的：没有公钥时「验不过」而不是「跳过验签」。
 把「没配」解释成「不校验」，等于把整个信任锚改成了可选项。
 """
 
@@ -149,6 +151,18 @@ def verify_rs256(public: dict[str, Any], signing_input: bytes, signature: bytes)
 
 
 # --------------------------------------------------------------------------- 选择
+def builtin_pubkey() -> dict[str, Any] | None:
+    """构建期写入的内置公钥（`_builtin.py` 由打包脚本生成，仓库里不存在）。"""
+    try:
+        from . import _builtin
+    except ImportError:  # 源码树 / 未注入公钥的构建
+        return None
+    document = getattr(_builtin, "PUBKEY", None)
+    if document is None:
+        return None
+    return parse_pubkey(document)
+
+
 def load_pubkey(override: str = "") -> dict[str, Any] | None:
     """按优先级选出可信公钥。返回 None 表示**没有可信公钥**（验签必然失败）。
 
@@ -177,6 +191,9 @@ def load_pubkey(override: str = "") -> dict[str, Any] | None:
             except (OSError, ValueError) as exc:
                 raise UpdateError(f"VIBE_UPDATE_PUBKEY 文件不可读或不是 JSON：{path}", kind="shape") from exc
         return parse_pubkey(document)
+    embedded = builtin_pubkey()
+    if embedded is not None:
+        return embedded
     if BUILTIN_PUBKEY is not None:
         return parse_pubkey(BUILTIN_PUBKEY)
     return None
@@ -186,6 +203,7 @@ __all__ = [
     "ALLOWED_ALGS",
     "BUILTIN_PUBKEY",
     "MIN_MODULUS_BITS",
+    "builtin_pubkey",
     "decode_signature",
     "load_pubkey",
     "parse_pubkey",

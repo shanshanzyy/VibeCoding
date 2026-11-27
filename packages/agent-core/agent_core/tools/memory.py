@@ -31,6 +31,12 @@ def _remember(ctx: ToolContext, args: dict) -> ToolResult:
             "记忆功能未启用（VIBE_MEMORY=0），无法写入记忆。"
             "请直接说明你的结论，不要尝试记住内容。"
         )
+    if not getattr(ctx, "memory_project_enabled", True):
+        raise ToolError(
+            "项目记忆已停用（设置面板里的「项目记忆」开关关闭了）。"
+            "模型提议的记忆属于当前工作区，不能写入。"
+            "请直接说明你的结论，不要尝试记住内容。"
+        )
     text = str(args.get("text") or "").strip()
     if not text:
         raise ToolError("缺少 text 参数：请给出要记住的内容（一句话）")

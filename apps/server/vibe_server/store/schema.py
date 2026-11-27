@@ -276,6 +276,29 @@ CREATE TABLE IF NOT EXISTS client_releases (
 );
 CREATE INDEX IF NOT EXISTS idx_client_releases_lookup
     ON client_releases(channel, platform, arch, seq DESC);
+
+-- ------------------------------------------------------------------ 任务下发
+-- 治理面把一条任务**指定**给单台设备，客户端领取后只用只读工具面执行，
+-- 回报状态与截断摘要。prompt 正文只服务于此链路，审计不落它。
+-- 状态机只允许 pending→claimed→running→{succeeded|failed}；
+-- pending/claimed/running 超过 created_at+ttl_seconds 记为 expired；
+-- cancelled 只从 pending/claimed 进入。
+CREATE TABLE IF NOT EXISTS client_tasks (
+    id           TEXT PRIMARY KEY,
+    device_id    TEXT NOT NULL,
+    created_by   TEXT NOT NULL DEFAULT '',
+    prompt       TEXT NOT NULL,
+    state        TEXT NOT NULL DEFAULT 'pending',
+    created_at   INTEGER NOT NULL,
+    claimed_at   INTEGER,
+    finished_at  INTEGER,
+    summary      TEXT NOT NULL DEFAULT '',
+    error        TEXT NOT NULL DEFAULT '',
+    cancelled_at INTEGER,
+    ttl_seconds  INTEGER NOT NULL DEFAULT 3600
+);
+CREATE INDEX IF NOT EXISTS idx_client_tasks_device
+    ON client_tasks(device_id, state, created_at);
 """
 
 
@@ -430,6 +453,18 @@ CREATE TABLE IF NOT EXISTS client_releases (
 );
 CREATE INDEX IF NOT EXISTS idx_client_releases_lookup
     ON client_releases(channel, platform, arch, seq DESC);
+
+-- 与 SQLITE 版本语义一致：治理面任务下发台账。
+CREATE TABLE IF NOT EXISTS client_tasks (
+    id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', created_at BIGINT NOT NULL,
+    claimed_at BIGINT, finished_at BIGINT,
+    summary TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+    cancelled_at BIGINT, ttl_seconds INTEGER NOT NULL DEFAULT 3600
+);
+CREATE INDEX IF NOT EXISTS idx_client_tasks_device
+    ON client_tasks(device_id, state, created_at);
 """
 
 __all__ = ["POSTGRES", "SQLITE"]

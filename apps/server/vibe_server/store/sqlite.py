@@ -680,6 +680,130 @@ class SQLiteStore(Store):
         )
         return changed > 0
 
+    # ============================================================== 任务下发
+    _TASK_COLS = (
+        "id, device_id, created_by, prompt, state, created_at, claimed_at,"
+        " finished_at, summary, error, cancelled_at, ttl_seconds"
+    )
+
+    def insert_task(
+        self,
+        task_id: str,
+        *,
+        device_id: str,
+        created_by: str,
+        prompt: str,
+        ttl_seconds: int,
+        now: int,
+    ) -> Row:
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO client_tasks (id, device_id, created_by, prompt, state,"
+                " created_at, ttl_seconds) VALUES (:id,:did,:by,:prompt,'pending',:now,:ttl)",
+                {
+                    "id": task_id,
+                    "did": device_id,
+                    "by": created_by,
+                    "prompt": prompt,
+                    "now": now,
+                    "ttl": ttl_seconds,
+                },
+            )
+        return self.get_task(task_id) or {}
+
+    def get_task(self, task_id: str) -> Row | None:
+        return self._one(
+            "SELECT " + self._TASK_COLS + " FROM client_tasks WHERE id = :id",
+            {"id": task_id},
+        )
+
+    def list_tasks(
+        self,
+        *,
+        device_id: str = "",
+        created_by: str = "",
+        state: str = "",
+        limit: int = 100,
+    ) -> list[Row]:
+        where: list[str] = []
+        params: dict[str, object] = {"limit": limit}
+        if device_id:
+            where.append("device_id = :did")
+            params["did"] = device_id
+        if created_by:
+            where.append("created_by = :by")
+            params["by"] = created_by
+        if state:
+            where.append("state = :state")
+            params["state"] = state
+        sql = "SELECT " + self._TASK_COLS + " FROM client_tasks"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at DESC LIMIT :limit"
+        return self._all(sql, params)
+
+    def claim_task(self, device_id: str, now: int) -> Row | None:
+        """原子领取。`tx()` 是 BEGIN IMMEDIATE：选与改在同一把写锁里完成。"""
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT id FROM client_tasks"
+                " WHERE device_id = :did AND state = 'pending'"
+                "   AND created_at + ttl_seconds > :now"
+                " ORDER BY created_at ASC LIMIT 1",
+                {"did": device_id, "now": now},
+            ).fetchone()
+            if row is None:
+                return None
+            cur = conn.execute(
+                "UPDATE client_tasks SET state = 'claimed', claimed_at = :now"
+                " WHERE id = :id AND state = 'pending'",
+                {"id": row["id"], "now": now},
+            )
+            if cur.rowcount == 0:
+                return None
+            claimed = conn.execute(
+                "SELECT " + self._TASK_COLS + " FROM client_tasks WHERE id = :id",
+                {"id": row["id"]},
+            ).fetchone()
+            return dict(claimed) if claimed is not None else None
+
+    def finish_task(
+        self, task_id: str, *, state: str, summary: str, error: str, now: int
+    ) -> bool:
+        changed = self._run(
+            "UPDATE client_tasks SET state = :state, summary = :summary, error = :error,"
+            " finished_at = CASE WHEN :state IN ('succeeded','failed') THEN :now"
+            " ELSE finished_at END"
+            " WHERE id = :id AND ("
+            "   (:state = 'running' AND state = 'claimed')"
+            "   OR (:state IN ('succeeded','failed') AND state IN ('claimed','running'))"
+            " )",
+            {
+                "id": task_id,
+                "state": state,
+                "summary": summary,
+                "error": error,
+                "now": now,
+            },
+        )
+        return changed > 0
+
+    def cancel_task(self, task_id: str, now: int) -> bool:
+        changed = self._run(
+            "UPDATE client_tasks SET state = 'cancelled', cancelled_at = :now,"
+            " finished_at = :now WHERE id = :id AND state IN ('pending','claimed')",
+            {"id": task_id, "now": now},
+        )
+        return changed > 0
+
+    def expire_tasks(self, now: int) -> int:
+        return self._run(
+            "UPDATE client_tasks SET state = 'expired', finished_at = :now"
+            " WHERE state IN ('pending','claimed','running')"
+            "   AND created_at + ttl_seconds <= :now",
+            {"now": now},
+        )
+
     def revoke_access_jti(self, jti: str, expires_at: int, now: int) -> None:
         with self.tx() as conn:
             conn.execute(
@@ -1116,7 +1240,13 @@ class SQLiteStore(Store):
         return self._all(
             # 别名用 events/n，两个都要：SQL 里写 events 可读性好，
             # 但服务层按 n 读。统一成 n 会丢掉可读性，索性两个都给。
-            f"SELECT event_type, COUNT(*) AS n, COUNT(*) AS events, MAX(ts) AS last_ts"
+            # severity_high 只在 review.run 行有意义：按 payload 里的
+            # severity_high 求和，供概览「审查严重问题」卡片使用；
+            # json_valid 兜住历史脏数据，坏 JSON 记 0 而不是让整条汇总失败。
+            f"SELECT event_type, COUNT(*) AS n, COUNT(*) AS events, MAX(ts) AS last_ts,"
+            f" COALESCE(SUM(CASE WHEN event_type = 'review.run' AND json_valid(payload)"
+            f"  THEN COALESCE(json_extract(payload, '$.severity_high'), 0) ELSE 0 END), 0)"
+            f" AS severity_high"
             f" FROM audit_events{where} GROUP BY event_type ORDER BY n DESC",
             params,
         )

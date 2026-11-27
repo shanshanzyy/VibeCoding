@@ -34,9 +34,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_core.config import Config  # noqa: E402
 from agent_core.host.server import HostServer  # noqa: E402
-from agent_core.host.session import Session  # noqa: E402
+from agent_core.host.session import BusyError, Session, StaleFileError  # noqa: E402
 from agent_core.lsp import servers  # noqa: E402
-from agent_core.lsp.manager import LspManager, _uri_to_path, set_manager  # noqa: E402
+from agent_core.lsp.manager import (  # noqa: E402
+    LspManager,
+    _completion_result,
+    _highlight_ranges,
+    _hover_contents,
+    _signature_result,
+    _snippet_to_plain,
+    _uri_to_path,
+    set_manager,
+)
 from agent_core.lsp.servers import ServerInfo  # noqa: E402
 from agent_core.tools import build_default_registry  # noqa: E402
 from tests.test_agent_loop import FakeClient  # noqa: E402
@@ -48,6 +57,23 @@ FAKE_SERVER = r'''
 import json, os, sys
 
 LOG, MODE, DEF_URI, RENAME_URI, MARKER = sys.argv[1:6]
+# 同目录的另一个文件：跨文件引用与调用关系都回它，用来验证相对化基准是
+# **工作区根**而不是当前文件目录。
+DEFS_URI = RENAME_URI[: -len("ren.py")] + "defs.py"
+
+
+def item(name, uri, line, char, kind=12):
+    """`CallHierarchyItem` 的最小形态（名称 + uri + selectionRange）。"""
+    return {
+        "name": name,
+        "detail": "",
+        "kind": kind,
+        "uri": uri,
+        "range": {"start": {"line": line, "character": 0},
+                  "end": {"line": line, "character": char + len(name)}},
+        "selectionRange": {"start": {"line": line, "character": char},
+                           "end": {"line": line, "character": char + len(name)}},
+    }
 
 
 def log(event, **extra):
@@ -117,9 +143,21 @@ def handle(message):
 
     if method == "initialize":
         log("initialize")
+        caps = {"textDocumentSync": 1, "definitionProvider": True,
+                "renameProvider": True, "referencesProvider": True,
+                "documentSymbolProvider": True, "callHierarchyProvider": True,
+                "codeActionProvider": True}
+        # `nocaps` 用来验证：服务器没声明的能力要直接不发请求（M25）。
+        if MODE != "nocaps":
+            caps.update({"implementationProvider": True,
+                         "typeDefinitionProvider": True,
+                         "workspaceSymbolProvider": True,
+                         "hoverProvider": True,
+                         "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
+                         "documentHighlightProvider": True,
+                         "completionProvider": {"triggerCharacters": [".", ":"]}})
         send({"jsonrpc": "2.0", "id": rid, "result": {
-            "capabilities": {"textDocumentSync": 1, "definitionProvider": True,
-                             "renameProvider": True},
+            "capabilities": caps,
             "serverInfo": {"name": "fake-lsp", "version": "0.1"},
         }})
     elif method == "initialized":
@@ -150,6 +188,94 @@ def handle(message):
             "range": {"start": {"line": 4, "character": 1},
                       "end": {"line": 4, "character": 8}},
         }})
+    elif method == "textDocument/implementation":
+        log("implementation", uri=doc.get("uri"), position=params.get("position"))
+        hit = {"uri": DEFS_URI,
+               "range": {"start": {"line": 1, "character": 0},
+                         "end": {"line": 1, "character": 4}}}
+        send({"jsonrpc": "2.0", "id": rid, "result": [
+            hit,
+            dict(hit),  # 重复位置：归一化时去重
+            {"uri": RENAME_URI,
+             "range": {"start": {"line": 2, "character": 8},
+                       "end": {"line": 2, "character": 13}}},
+        ]})
+    elif method == "textDocument/typeDefinition":
+        log("typeDefinition", uri=doc.get("uri"), position=params.get("position"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "uri": DEFS_URI,
+            "range": {"start": {"line": 0, "character": 0},
+                      "end": {"line": 0, "character": 6}},
+        }})
+    elif method == "workspace/symbol":
+        log("workspaceSymbol", query=params.get("query"))
+        send({"jsonrpc": "2.0", "id": rid, "result": [
+            {"name": "helper", "kind": 12, "containerName": "target",
+             "location": {"uri": DEF_URI, "range": {
+                 "start": {"line": 0, "character": 0},
+                 "end": {"line": 0, "character": 6}}}},
+            {"name": "gamma", "kind": 13,
+             "location": {"uri": RENAME_URI, "range": {
+                 "start": {"line": 2, "character": 0},
+                 "end": {"line": 2, "character": 5}}}},
+        ]})
+    elif method == "textDocument/hover":
+        log("hover", uri=doc.get("uri"), position=params.get("position"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "contents": {"kind": "markdown", "value": "**concat** 拼接两个字符串"},
+            "range": {"start": {"line": 1, "character": 0},
+                      "end": {"line": 1, "character": 6}},
+        }})
+    elif method == "textDocument/signatureHelp":
+        log("signatureHelp", uri=doc.get("uri"), position=params.get("position"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "signatures": [
+                {"label": "concat(a: str, b: str) -> str",
+                 "documentation": {"kind": "markdown", "value": "拼接两个字符串"},
+                 "parameters": [{"label": "a: str"}, {"label": [7, 13]}]},
+                {"label": "concat(items: list) -> str",
+                 "parameters": [{"label": "items: list"}]},
+            ],
+            "activeSignature": 0,
+            "activeParameter": 1,
+        }})
+    elif method == "textDocument/documentHighlight":
+        log("documentHighlight", uri=doc.get("uri"), position=params.get("position"))
+        send({"jsonrpc": "2.0", "id": rid, "result": [
+            {"range": {"start": {"line": 2, "character": 8},
+                       "end": {"line": 2, "character": 13}}, "kind": 2},
+            {"range": {"start": {"line": 1, "character": 0},
+                       "end": {"line": 1, "character": 4}}, "kind": 1},
+            {"range": {"start": {"line": 3, "character": 0},
+                       "end": {"line": 3, "character": 4}}},
+        ]})
+    elif method == "textDocument/completion":
+        # M28：混合 plain / textEdit / snippet / deprecated / 非法项，
+        # 归一化层必须在同一条回包里全部处理掉。
+        log("completion", uri=doc.get("uri"), position=params.get("position"),
+            context=params.get("context"))
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "isIncomplete": False,
+            "itemDefaults": {"insertTextFormat": 1},
+            "items": [
+                {"label": "concat", "kind": 3,
+                 "detail": "def concat(a, b)",
+                 "documentation": {"kind": "markdown", "value": "拼接两个字符串"},
+                 "insertText": "concat"},
+                {"label": "concat_all", "kind": 3,
+                 "textEdit": {
+                     "range": {"start": {"line": 1, "character": 0},
+                               "end": {"line": 1, "character": 4}},
+                     "newText": "concat_all"},
+                 "sortText": "0002"},
+                {"label": "for_loop", "kind": 15,
+                 "insertText": "for ${1:item} in ${2:items}:",
+                 "insertTextFormat": 2},
+                {"label": "old_api", "kind": 3, "insertText": "old_api",
+                 "deprecated": True},
+                {"label": "   ", "kind": 3, "insertText": "blank"},
+            ],
+        }})
     elif method == "textDocument/rename":
         log("rename", newName=params.get("newName"))
         send({"jsonrpc": "2.0", "id": rid, "result": {"changes": {RENAME_URI: [
@@ -158,6 +284,105 @@ def handle(message):
             {"range": {"start": {"line": 0, "character": 0},
                        "end": {"line": 0, "character": 5}}, "newText": params.get("newName")},
         ]}}})
+    elif method == "textDocument/references":
+        log("references", uri=doc.get("uri"),
+            includeDeclaration=(params.get("context") or {}).get("includeDeclaration"))
+        uri = doc.get("uri") or ""
+        hit = {"uri": RENAME_URI,
+               "range": {"start": {"line": 1, "character": 0},
+                         "end": {"line": 1, "character": 4}}}
+        send({"jsonrpc": "2.0", "id": rid, "result": [
+            {"uri": uri, "range": {"start": {"line": 1, "character": 0},
+                                   "end": {"line": 1, "character": 4}}},
+            hit,
+            dict(hit),  # 部分服务器会重复回同一条：归一化时按位置去重
+            {"uri": DEFS_URI, "range": {"start": {"line": 0, "character": 0},
+                                        "end": {"line": 0, "character": 6}}},
+        ]})
+    elif method == "textDocument/documentSymbol":
+        log("documentSymbol", uri=doc.get("uri"))
+        uri = doc.get("uri") or ""
+        if "flat" in uri:
+            # 扁平 `SymbolInformation`：自带 location 与 containerName
+            result = [
+                {"name": "flat_fn", "kind": 12, "containerName": "modA",
+                 "location": {"uri": uri, "range": {
+                     "start": {"line": 0, "character": 0},
+                     "end": {"line": 0, "character": 7}}}},
+                {"name": "flat_var", "kind": 13,
+                 "location": {"uri": uri, "range": {
+                     "start": {"line": 2, "character": 4},
+                     "end": {"line": 2, "character": 8}}}},
+            ]
+        else:
+            # 层级 `DocumentSymbol`：位置取 selectionRange，children 递归
+            result = [
+                {"name": "alpha", "kind": 13, "detail": "int",
+                 "range": {"start": {"line": 0, "character": 0},
+                           "end": {"line": 2, "character": 10}},
+                 "selectionRange": {"start": {"line": 0, "character": 0},
+                                    "end": {"line": 0, "character": 5}},
+                 "children": [
+                     {"name": "nested", "kind": 12,
+                      "selectionRange": {"start": {"line": 1, "character": 0},
+                                         "end": {"line": 1, "character": 6}}},
+                 ]},
+            ]
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "textDocument/prepareCallHierarchy":
+        log("prepareCallHierarchy", uri=doc.get("uri"), position=params.get("position"))
+        uri = doc.get("uri") or ""
+        if "nocalls" in uri:
+            result = []  # 当前位置不是可分析符号
+        else:
+            result = [item("boom" if "boom" in uri else "gamma", uri, 2, 8)]
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "callHierarchy/incomingCalls":
+        name = ((params.get("item") or {}).get("name")) or ""
+        log("incomingCalls", name=name)
+        if name == "boom":
+            send({"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": -32601, "message": "sub request unavailable"}})
+        elif name == "gamma":
+            result = [{"from": item("beta", RENAME_URI, 1, 0), "fromRanges": []}]
+        elif name == "beta":
+            result = [{"from": item("alpha", RENAME_URI, 0, 0), "fromRanges": []},
+                      {"from": item("gamma", RENAME_URI, 2, 8), "fromRanges": []}]
+        else:
+            result = []
+        if name != "boom":
+            send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "callHierarchy/outgoingCalls":
+        name = ((params.get("item") or {}).get("name")) or ""
+        log("outgoingCalls", name=name)
+        result = (
+            [{"to": item("delta", RENAME_URI, 0, 4), "fromRanges": []}]
+            if name == "gamma"
+            else []
+        )
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "textDocument/codeAction":
+        log("codeAction", uri=doc.get("uri"))
+        uri = doc.get("uri") or ""
+        send({"jsonrpc": "2.0", "id": rid, "result": [
+            {"title": "修复：beta 改为 42", "kind": "quickfix", "isPreferred": True,
+             "edit": {"changes": {uri: [
+                 {"range": {"start": {"line": 1, "character": 0},
+                            "end": {"line": 1, "character": 8}},
+                  "newText": "beta = 42"},
+             ]}}},
+            {"title": "整理导入", "kind": "source.organizeImports",
+             "command": {"title": "organize", "command": "fake.organize"}},
+            {"title": "修复并执行", "kind": "quickfix.fixall",
+             "edit": {"changes": {uri: [
+                 {"range": {"start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 5}},
+                  "newText": "first"},
+             ]}},
+             "command": {"title": "after", "command": "fake.after"}},
+            {"title": "提取函数", "kind": "refactor.extract",
+             "disabled": {"reason": "需要索引就绪"}},
+        ]})
     elif rid is not None:
         send({"jsonrpc": "2.0", "id": rid, "result": None})
 
@@ -212,6 +437,12 @@ class LspTestCase(unittest.TestCase):
         (self.ws / "ren.py").write_text(
             "alpha = 1\nbeta = 2\ngamma = alpha\n", encoding="utf-8", newline=""
         )
+        # 代码智能（M19）用的样例文件：扁平大纲、无调用符号、子请求失败、子目录文件
+        (self.ws / "flat.py").write_text("flat_fn()\n", encoding="utf-8", newline="")
+        (self.ws / "nocalls.py").write_text("x = 1\n", encoding="utf-8", newline="")
+        (self.ws / "boom.py").write_text("boom()\n", encoding="utf-8", newline="")
+        (self.ws / "sub").mkdir()
+        (self.ws / "sub" / "inner.py").write_text("inner = 1\n", encoding="utf-8", newline="")
 
     def tearDown(self) -> None:
         # 顺序要紧：unittest 的 tearDown **先于** addCleanup 执行，而假语言服务器
@@ -530,6 +761,10 @@ class ConfigTests(unittest.TestCase):
         config = Config.load(self.ws)
         self.assertEqual(config.lsp_mode, "auto")
         self.assertEqual(config.lsp_idle_seconds, 300)
+        self.assertEqual(config.lsp_references_max, 500)
+        self.assertEqual(config.lsp_symbols_max, 500)
+        self.assertEqual(config.lsp_call_depth, 3)
+        self.assertEqual(config.lsp_actions_max, 50)
 
     def test_env_overrides(self) -> None:
         with mock.patch.dict(
@@ -538,6 +773,41 @@ class ConfigTests(unittest.TestCase):
             config = Config.load(self.ws)
         self.assertEqual(config.lsp_mode, "off")
         self.assertEqual(config.lsp_idle_seconds, 45)
+
+    def test_code_intel_env_overrides(self) -> None:
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "VIBE_LSP_REFS_MAX": "12",
+                "VIBE_LSP_SYMBOLS_MAX": "34",
+                "VIBE_LSP_CALL_DEPTH": "5",
+                "VIBE_LSP_ACTIONS_MAX": "7",
+            },
+            clear=False,
+        ):
+            config = Config.load(self.ws)
+        self.assertEqual(config.lsp_references_max, 12)
+        self.assertEqual(config.lsp_symbols_max, 34)
+        self.assertEqual(config.lsp_call_depth, 5)
+        self.assertEqual(config.lsp_actions_max, 7)
+
+    def test_code_intel_values_are_clamped(self) -> None:
+        """0 会让列表恒为空，过大则回包失控 —— 两端都要夹住。"""
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "VIBE_LSP_REFS_MAX": "0",
+                "VIBE_LSP_SYMBOLS_MAX": "999999",
+                "VIBE_LSP_CALL_DEPTH": "99",
+                "VIBE_LSP_ACTIONS_MAX": "0",
+            },
+            clear=False,
+        ):
+            config = Config.load(self.ws)
+        self.assertEqual(config.lsp_references_max, 1)
+        self.assertEqual(config.lsp_symbols_max, 5000)
+        self.assertEqual(config.lsp_call_depth, 5)
+        self.assertEqual(config.lsp_actions_max, 1)
 
     def test_bad_mode_is_rejected(self) -> None:
         with mock.patch.dict("os.environ", {"VIBE_LSP": "maybe"}, clear=False):
@@ -695,7 +965,752 @@ class SessionLspTests(LspTestCase):
             session.lsp_diagnostics("../outside.py")
 
 
-# --------------------------------------------------------------------------- E6 工具注册
+# --------------------------------------------------------------------------- M19 代码智能
+class CodeIntelTests(LspTestCase):
+    """引用 / 大纲 / 调用关系 / 影响分析：归一化、上限、深度、降级。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.manager_ = self.manager()
+        set_manager(self.manager_)
+
+    def _session(self, **overrides) -> Session:
+        return Session(self.config(**overrides), client=FakeClient([]))
+
+    def test_references_dedupe_sorted_and_one_based(self) -> None:
+        data = self._session().lsp_references("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 2, "同位置重复回包只算一次")
+        self.assertFalse(data["truncated"])
+        self.assertEqual(
+            data["files"],
+            [{"path": "defs.py", "count": 1}, {"path": "ren.py", "count": 1}],
+        )
+        first, second = data["locations"]
+        self.assertEqual((first["path"], first["line"]), ("defs.py", 1))
+        self.assertEqual((second["path"], second["line"]), ("ren.py", 2))
+        # 发给服务器的是 0 基行号
+        self.assertEqual(self.records("references")[0]["includeDeclaration"], False)
+
+    def test_references_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_references_max=1).lsp_references("ren.py", 2, 4)
+        self.assertEqual(data["total"], 2)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["locations"]), 1, "超上限只截断，不丢 total")
+
+    def test_references_outside_workspace_is_flagged(self) -> None:
+        """相对化基准是**工作区根**：子目录文件引用兄弟目录不算 outside。"""
+        cfg = replace(self.config(), workspace=str(self.ws / "sub"))
+        data = self.manager_.references(
+            cfg, self.ws / "sub" / "inner.py", "sub/inner.py", 1, 0
+        )
+        self.assertEqual(data["total"], 3)
+        outside = [item for item in data["locations"] if item["outside"]]
+        self.assertEqual(len(outside), 2)
+        inside = next(item for item in data["locations"] if not item["outside"])
+        self.assertEqual(inside["path"], "inner.py")
+
+    def test_symbols_hierarchical_flattened(self) -> None:
+        data = self._session().lsp_symbols("ren.py")
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 2)
+        parent, child = data["symbols"]
+        self.assertEqual(
+            (parent["name"], parent["kindLabel"], parent["depth"]), ("alpha", "变量", 0)
+        )
+        self.assertEqual((parent["line"], parent["container"]), (1, ""))
+        self.assertEqual(
+            (child["name"], child["kindLabel"], child["depth"]),
+            ("nested", "函数", 1),
+        )
+        self.assertEqual(child["container"], "alpha")
+
+    def test_symbols_flat_form_kept(self) -> None:
+        """`SymbolInformation`（带 location / containerName）同样拍平。"""
+        data = self._session().lsp_symbols("flat.py")
+        self.assertEqual([item["name"] for item in data["symbols"]], ["flat_fn", "flat_var"])
+        self.assertEqual(data["symbols"][0]["container"], "modA")
+        self.assertEqual(data["symbols"][0]["depth"], 0)
+        self.assertEqual(data["symbols"][0]["line"], 1)
+
+    def test_symbols_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_symbols_max=1).lsp_symbols("ren.py")
+        self.assertEqual(data["total"], 2)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["symbols"]), 1)
+
+    def test_calls_depth_and_cycle_guard(self) -> None:
+        session = self._session()
+        shallow = session.lsp_calls("ren.py", 3, 9, "in", 1)
+        self.assertTrue(shallow["available"])
+        self.assertEqual({item["name"] for item in shallow["nodes"]}, {"gamma", "beta"})
+        self.assertEqual(len(shallow["edges"]), 1)
+        root = next(item for item in shallow["nodes"] if item["root"])
+        self.assertEqual((root["name"], root["line"]), ("gamma", 3))
+
+        deep = session.lsp_calls("ren.py", 3, 9, "in")
+        self.assertEqual(
+            {item["name"] for item in deep["nodes"]}, {"gamma", "beta", "alpha"}
+        )
+        # 环（beta 的调用者里又出现 gamma）只多一条边，不会无限展开
+        self.assertEqual(len(deep["edges"]), 3)
+        self.assertEqual(len(deep["nodes"]), 3)
+
+    def test_calls_outgoing_direction(self) -> None:
+        data = self._session().lsp_calls("ren.py", 3, 9, "out", 2)
+        self.assertEqual({item["name"] for item in data["nodes"]}, {"gamma", "delta"})
+        self.assertEqual(len(data["edges"]), 1)
+
+    def test_calls_without_symbol_degrades_softly(self) -> None:
+        data = self._session().lsp_calls("nocalls.py", 1, 0, "in")
+        self.assertTrue(data["available"])
+        self.assertEqual(data["nodes"], [])
+        self.assertIn("没有可分析", data["reason"])
+
+    def test_calls_subrequest_failure_keeps_root(self) -> None:
+        """子请求失败只降级这一块：根节点照常返回并给出原因。"""
+        data = self._session().lsp_calls("boom.py", 1, 0, "in")
+        self.assertTrue(data["available"])
+        self.assertEqual(len(data["nodes"]), 1)
+        self.assertIn("调用关系不可用", data["reason"])
+
+    def test_calls_node_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_references_max=1).lsp_calls("ren.py", 3, 9, "in")
+        self.assertEqual(len(data["nodes"]), 1)
+        self.assertTrue(data["truncated"])
+
+    def test_impact_aggregates_references_and_callers(self) -> None:
+        data = self._session().lsp_impact("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(
+            data["totals"], {"files": 2, "references": 2, "callers": 2, "outside": 0}
+        )
+        self.assertEqual(data["files"][0]["path"], "ren.py")
+        self.assertEqual(data["files"][0]["references"], 1)
+        self.assertEqual(data["files"][0]["callers"], 2)
+        self.assertEqual(data["files"][1]["path"], "defs.py")
+
+    def test_actions_normalized_and_safe(self) -> None:
+        data = self._session().lsp_actions("ren.py", 2, 3)
+        self.assertTrue(data["available"])
+        self.assertEqual((data["total"], len(data["actions"])), (4, 4))
+        by_title = {item["title"]: item for item in data["actions"]}
+        fix = by_title["修复：beta 改为 42"]
+        self.assertEqual((fix["kindLabel"], fix["hasEdit"], fix["isPreferred"]),
+                         ("快速修复", True, True))
+        self.assertNotIn("edit", fix, "列表端点不携带编辑正文")
+        command = by_title["整理导入"]
+        self.assertFalse(command["hasEdit"])
+        self.assertIn("安全策略", command["reason"])
+        self.assertTrue(by_title["提取函数"]["disabled"])
+        self.assertEqual(by_title["提取函数"]["reason"], "需要索引就绪")
+        mixed = by_title["修复并执行"]
+        self.assertTrue(mixed["hasEdit"])
+        self.assertEqual(mixed["kindLabel"], "快速修复")
+        self.assertEqual(
+            len({item["id"] for item in data["actions"]}), 4, "id 不重复"
+        )
+
+    def test_actions_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_actions_max=2).lsp_actions("ren.py", 2, 3)
+        self.assertEqual(data["total"], 4)
+        self.assertEqual(len(data["actions"]), 2)
+        self.assertTrue(data["truncated"])
+
+    def test_mode_off_degrades_for_all_five(self) -> None:
+        session = self._session(mode="off")
+        for data in (
+            session.lsp_references("ren.py", 2, 4),
+            session.lsp_symbols("ren.py"),
+            session.lsp_calls("ren.py", 3, 9, "in"),
+            session.lsp_impact("ren.py", 2, 4),
+            session.lsp_actions("ren.py", 2, 3),
+        ):
+            self.assertFalse(data["available"])
+            self.assertIn("关闭", data["reason"])
+        self.assertEqual(self.events(), [], "off 模式下不该起任何语言服务器")
+
+
+class NavigationTests(LspTestCase):
+    """M25：全仓符号 / 跳实现 / 跳类型定义。能力协商、上限、降级。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.manager_ = self.manager()
+        set_manager(self.manager_)
+
+    def _session(self, **overrides) -> Session:
+        return Session(self.config(**overrides), client=FakeClient([]))
+
+    def test_workspace_symbols_lsp_shape(self) -> None:
+        data = self._session().lsp_workspace_symbols("ren.py", "help")
+        self.assertTrue(data["available"])
+        self.assertEqual(data["degraded"], "")
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(
+            [item["name"] for item in data["symbols"]], ["gamma", "helper"]
+        )
+        by_name = {item["name"]: item for item in data["symbols"]}
+        self.assertEqual(by_name["helper"]["path"], "target.py")
+        self.assertEqual((by_name["helper"]["line"], by_name["helper"]["char"]), (1, 0))
+        self.assertEqual(by_name["helper"]["kindLabel"], "函数")
+        self.assertEqual(by_name["helper"]["container"], "target")
+        self.assertEqual(by_name["gamma"]["path"], "ren.py")
+        self.assertEqual(by_name["gamma"]["line"], 3)
+        self.assertEqual(self.records("workspaceSymbol")[0]["query"], "help")
+
+    def test_workspace_symbols_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_symbols_max=1).lsp_workspace_symbols("ren.py", "a")
+        self.assertEqual(data["total"], 2)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["symbols"]), 1)
+
+    def test_workspace_symbols_empty_query_skips_server(self) -> None:
+        data = self._session().lsp_workspace_symbols("ren.py", "   ")
+        self.assertTrue(data["available"])
+        self.assertEqual(data["symbols"], [])
+        self.assertIn("请输入符号名", data["reason"])
+        self.assertEqual(self.events(), [], "空查询不该启动语言服务器")
+
+    def test_implementation_dedupes_and_one_based(self) -> None:
+        data = self._session().lsp_implementation("ren.py", 3, 2)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 2, "重复位置只算一次")
+        self.assertEqual(
+            [(item["path"], item["line"], item["char"]) for item in data["locations"]],
+            [("defs.py", 2, 0), ("ren.py", 3, 8)],
+        )
+        self.assertEqual(
+            self.records("implementation")[0]["position"],
+            {"line": 2, "character": 2},
+        )
+
+    def test_type_definition_single_location(self) -> None:
+        data = self._session().lsp_type_definition("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["locations"][0]["path"], "defs.py")
+        self.assertEqual(data["locations"][0]["line"], 1)
+
+    def test_implementation_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_references_max=1).lsp_implementation("ren.py", 3, 2)
+        self.assertEqual(data["total"], 2)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["locations"]), 1)
+
+    def test_mode_off_degrades_without_spawning(self) -> None:
+        session = self._session(mode="off")
+        for data in (
+            session.lsp_implementation("ren.py", 3, 2),
+            session.lsp_type_definition("ren.py", 2, 4),
+        ):
+            self.assertFalse(data["available"])
+            self.assertIn("关闭", data["reason"])
+        self.assertEqual(self.events(), [])
+
+
+class ReadingAssistTests(LspTestCase):
+    """M26：悬停文档 / 参数提示 / 同名标记。能力协商、上限、1 基行号。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.manager_ = self.manager()
+        set_manager(self.manager_)
+
+    def _session(self, **overrides) -> Session:
+        return Session(self.config(**overrides), client=FakeClient([]))
+
+    def test_hover_shape_and_position(self) -> None:
+        data = self._session().lsp_hover("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["language"], "python")
+        self.assertEqual(data["server"], "fake-lsp")
+        self.assertEqual(
+            data["contents"],
+            [{"kind": "markdown", "text": "**concat** 拼接两个字符串"}],
+        )
+        self.assertEqual(data["total"], 1)
+        self.assertFalse(data["truncated"])
+        self.assertEqual(
+            self.records("hover")[0]["position"], {"line": 1, "character": 4}
+        )
+
+    def test_signature_shape_slices_range_labels(self) -> None:
+        data = self._session().lsp_signature("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 2)
+        first = data["signatures"][0]
+        self.assertEqual(first["label"], "concat(a: str, b: str) -> str")
+        self.assertEqual(first["documentation"], "拼接两个字符串")
+        self.assertEqual(
+            [item["label"] for item in first["parameters"]], ["a: str", "a: str"]
+        )
+        self.assertEqual((data["activeSignature"], data["activeParameter"]), (0, 1))
+
+    def test_highlight_one_based_lines_and_kinds(self) -> None:
+        data = self._session().lsp_highlight("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(
+            [
+                (
+                    item["line"], item["char"],
+                    item["endLine"], item["endChar"], item["kind"],
+                )
+                for item in data["ranges"]
+            ],
+            [(2, 0, 2, 4, "read"), (3, 8, 3, 13, "write"), (4, 0, 4, 4, "text")],
+        )
+
+    def test_highlight_limit_reports_truncated(self) -> None:
+        data = self._session(lsp_references_max=1).lsp_highlight("ren.py", 2, 4)
+        self.assertEqual(data["total"], 3)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["ranges"]), 1)
+
+    def test_mode_off_degrades_without_spawning(self) -> None:
+        session = self._session(mode="off")
+        for data in (
+            session.lsp_hover("ren.py", 2, 4),
+            session.lsp_signature("ren.py", 2, 4),
+            session.lsp_highlight("ren.py", 2, 4),
+        ):
+            self.assertFalse(data["available"])
+            self.assertIn("关闭", data["reason"])
+        self.assertEqual(self.events(), [])
+
+
+class CompletionTests(LspTestCase):
+    """M28：符号补全的形状、位置、上下文与诚实降级。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.manager_ = self.manager()
+        set_manager(self.manager_)
+
+    def _session(self, **overrides) -> Session:
+        return Session(self.config(**overrides), client=FakeClient([]))
+
+    def test_completion_shape_and_position(self) -> None:
+        data = self._session().lsp_completion("ren.py", 2, 4)
+        self.assertTrue(data["available"])
+        self.assertEqual(data["language"], "python")
+        self.assertEqual(data["server"], "fake-lsp")
+        self.assertEqual(data["total"], 4)
+        self.assertFalse(data["truncated"])
+        self.assertFalse(data["isIncomplete"])
+        self.assertEqual(
+            [item["label"] for item in data["items"]],
+            ["concat", "concat_all", "for_loop", "old_api"],
+        )
+        first = data["items"][0]
+        self.assertEqual(first["kind"], 3)
+        self.assertEqual(first["detail"], "def concat(a, b)")
+        self.assertEqual(first["documentation"], "拼接两个字符串")
+        self.assertEqual(first["insertText"], "concat")
+        self.assertNotIn("range", first)
+        self.assertEqual(
+            data["items"][1]["range"],
+            {"line": 2, "char": 0, "endLine": 2, "endChar": 4},
+        )
+        self.assertEqual(data["items"][2]["insertText"], "for item in items:")
+        self.assertTrue(data["items"][2]["snippet"])
+        self.assertTrue(data["items"][3]["deprecated"])
+        self.assertEqual(
+            self.records("completion")[0]["position"], {"line": 1, "character": 4}
+        )
+        self.assertEqual(
+            self.records("completion")[0]["context"], {"triggerKind": 1}
+        )
+
+    def test_trigger_character_enters_context(self) -> None:
+        data = self._session().lsp_completion("ren.py", 2, 4, ".")
+        self.assertTrue(data["available"])
+        self.assertEqual(
+            self.records("completion")[-1]["context"],
+            {"triggerKind": 2, "triggerCharacter": "."},
+        )
+
+    def test_trigger_is_sanitized(self) -> None:
+        self._session().lsp_completion("ren.py", 2, 4, "..")
+        self.assertEqual(
+            self.records("completion")[-1]["context"], {"triggerKind": 1}
+        )
+
+    def test_mode_off_degrades_without_spawning(self) -> None:
+        data = self._session(mode="off").lsp_completion("ren.py", 2, 4)
+        self.assertFalse(data["available"])
+        self.assertIn("关闭", data["reason"])
+        self.assertEqual(data["items"], [])
+        self.assertEqual(self.events(), [])
+
+
+class CompletionNormalizationTests(unittest.TestCase):
+    """M28：数组 / CompletionList / snippet / textEdit / itemDefaults 全部抹平。"""
+
+    def test_accepts_array_and_completion_list(self) -> None:
+        array = _completion_result([{"label": "a", "kind": 3}])
+        listed = _completion_result(
+            {"isIncomplete": True, "items": [{"label": "a", "kind": 3}]}
+        )
+        self.assertEqual(array["total"], 1)
+        self.assertTrue(listed["isIncomplete"])
+        self.assertEqual(listed["items"][0]["label"], "a")
+
+    def test_text_edit_wins_over_insert_text(self) -> None:
+        data = _completion_result([{
+            "label": "x",
+            "insertText": "ignored",
+            "textEdit": {
+                "newText": "xx",
+                "range": {
+                    "start": {"line": 0, "character": 1},
+                    "end": {"line": 0, "character": 3},
+                },
+            },
+        }])
+        item = data["items"][0]
+        self.assertEqual(item["insertText"], "xx")
+        self.assertEqual(item["range"]["char"], 1)
+
+    def test_snippet_placeholders_become_plain_text(self) -> None:
+        self.assertEqual(
+            _snippet_to_plain("for ${1:item} in ${2:items}:"), "for item in items:"
+        )
+        self.assertEqual(_snippet_to_plain("f(${1})"), "f()")
+        self.assertEqual(_snippet_to_plain("x = $1 + $2"), "x =  + ")
+        self.assertEqual(_snippet_to_plain("${1|one,two|}"), "one")
+        self.assertEqual(_snippet_to_plain("a \\$ b"), "a $ b")
+        data = _completion_result([{
+            "label": "loop",
+            "insertText": "${1:item} = 0",
+            "insertTextFormat": 2,
+        }])
+        self.assertEqual(data["items"][0]["insertText"], "item = 0")
+        self.assertTrue(data["items"][0]["snippet"])
+
+    def test_item_defaults_edit_range_applied(self) -> None:
+        data = _completion_result({
+            "itemDefaults": {
+                "editRange": {
+                    "start": {"line": 0, "character": 1},
+                    "end": {"line": 0, "character": 3},
+                }
+            },
+            "items": [{"label": "abc"}],
+        })
+        self.assertEqual(
+            data["items"][0]["range"],
+            {"line": 0, "char": 1, "endLine": 0, "endChar": 3},
+        )
+
+    def test_dedupe_keeps_first(self) -> None:
+        data = _completion_result([
+            {"label": "a", "kind": 3, "detail": "first"},
+            {"label": "a", "kind": 3, "detail": "second"},
+            {"label": "a", "kind": 3, "insertText": "b"},
+        ])
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["items"][0]["detail"], "first")
+
+    def test_truncates_count_at_limit(self) -> None:
+        items = [{"label": f"sym{i}", "kind": 3} for i in range(205)]
+        data = _completion_result(items)
+        self.assertEqual(data["total"], 205)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["items"]), 200)
+        self.assertEqual(_completion_result(items, limit=10)["items"][-1]["label"], "sym9")
+
+    def test_clamps_label_detail_and_documentation(self) -> None:
+        data = _completion_result([{
+            "label": "l" * 400,
+            "detail": "d" * 300,
+            "documentation": "x" * 3000,
+        }])
+        item = data["items"][0]
+        self.assertEqual(len(item["label"]), 300)
+        self.assertEqual(len(item["detail"]), 200)
+        self.assertEqual(len(item["documentation"]), 2000)
+
+    def test_invalid_items_and_kind_are_tolerated(self) -> None:
+        data = _completion_result([
+            {"label": "   "},
+            {"kind": 3},
+            {"label": "odd", "kind": 99},
+        ])
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["items"][0]["kind"], 0)
+
+
+class ReadingAssistNormalizationTests(unittest.TestCase):
+    """纯函数：各语言服务器回包形态的差异都在归一化层抹平。"""
+
+    def test_hover_accepts_string_markup_and_marked_string(self) -> None:
+        contents, total, truncated = _hover_contents(
+            {
+                "contents": [
+                    "纯字符串",
+                    {"kind": "plaintext", "value": "明文"},
+                    {"language": "python", "value": "x = 1"},
+                ]
+            }
+        )
+        self.assertEqual(
+            contents,
+            [
+                {"kind": "markdown", "text": "纯字符串"},
+                {"kind": "plaintext", "text": "明文"},
+                {"kind": "code", "text": "x = 1"},
+            ],
+        )
+        self.assertEqual((total, truncated), (3, False))
+
+    def test_hover_truncates_part_text(self) -> None:
+        contents, total, truncated = _hover_contents({"contents": "x" * 5000})
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(len(contents[0]["text"]), 4000)
+        self.assertEqual(total, 1)
+        self.assertTrue(truncated)
+
+    def test_hover_empty_and_invalid(self) -> None:
+        self.assertEqual(_hover_contents(None), ([], 0, False))
+        self.assertEqual(_hover_contents({"contents": []}), ([], 0, False))
+
+    def test_signature_clamps_out_of_range(self) -> None:
+        data = _signature_result(
+            {
+                "signatures": [{"label": "f(a)", "parameters": [{"label": "a"}]}],
+                "activeSignature": 9,
+                "activeParameter": 9,
+            }
+        )
+        self.assertEqual((data["activeSignature"], data["activeParameter"]), (0, 0))
+
+    def test_signature_truncates_count_and_documentation(self) -> None:
+        signatures = [
+            {"label": f"f{i}(a)", "documentation": "d" * 3000,
+             "parameters": [{"label": "a"}]}
+            for i in range(7)
+        ]
+        data = _signature_result({"signatures": signatures})
+        self.assertEqual(data["total"], 7)
+        self.assertEqual(len(data["signatures"]), 5)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["signatures"][0]["documentation"]), 2000)
+
+    def test_highlight_kind_mapping_and_limit(self) -> None:
+        ranges, total, truncated = _highlight_ranges(
+            [
+                {"range": {"start": {"line": 1, "character": 2},
+                           "end": {"line": 1, "character": 4}}, "kind": 1},
+                {"range": {"start": {"line": 0, "character": 0},
+                           "end": {"line": 0, "character": 1}}, "kind": 2},
+                {"range": {"start": {"line": 2, "character": 0},
+                           "end": {"line": 2, "character": 1}}, "kind": 9},
+            ],
+            2,
+        )
+        self.assertEqual([item["kind"] for item in ranges], ["write", "read"])
+        self.assertEqual(total, 3)
+        self.assertTrue(truncated)
+
+
+class NoCapsNavigationTests(LspTestCase):
+    """服务器不声明新能力时：不发请求、全仓符号走本地有界扫描。"""
+
+    MODE = "nocaps"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.manager_ = self.manager()
+        set_manager(self.manager_)
+
+    def _session(self, **overrides) -> Session:
+        return Session(self.config(**overrides), client=FakeClient([]))
+
+    def test_workspace_symbols_falls_back_to_local_scan(self) -> None:
+        data = self._session().lsp_workspace_symbols("ren.py", "helper")
+        self.assertTrue(data["available"])
+        self.assertEqual(data["degraded"], "local-scan")
+        self.assertIn("workspaceSymbolProvider", data["reason"])
+        self.assertEqual([item["name"] for item in data["symbols"]], ["helper"])
+        self.assertEqual(data["symbols"][0]["path"], "target.py")
+        self.assertEqual(data["symbols"][0]["line"], 1)
+        self.assertEqual(data["symbols"][0]["kindLabel"], "函数")
+        self.assertEqual(self.records("workspaceSymbol"), [], "不支持时不该发请求")
+
+    def test_jump_unsupported_reports_unavailable_without_request(self) -> None:
+        cases = (
+            ("lsp_implementation", "implementationProvider"),
+            ("lsp_type_definition", "typeDefinitionProvider"),
+        )
+        for method, capability in cases:
+            data = getattr(self._session(), method)("ren.py", 3, 2)
+            self.assertFalse(data["available"])
+            self.assertIn(capability, data["reason"])
+        self.assertEqual(self.records("implementation"), [])
+        self.assertEqual(self.records("typeDefinition"), [])
+
+    def test_reading_assist_unsupported_reports_without_request(self) -> None:
+        session = self._session()
+        for method, capability in (
+            ("lsp_hover", "hoverProvider"),
+            ("lsp_signature", "signatureHelpProvider"),
+            ("lsp_highlight", "documentHighlightProvider"),
+        ):
+            data = getattr(session, method)("ren.py", 2, 4)
+            self.assertFalse(data["available"])
+            self.assertIn(capability, data["reason"])
+        self.assertEqual(self.records("hover"), [])
+        self.assertEqual(self.records("signatureHelp"), [])
+        self.assertEqual(self.records("documentHighlight"), [])
+
+    def test_completion_unsupported_reports_without_request(self) -> None:
+        data = self._session().lsp_completion("ren.py", 2, 4)
+        self.assertFalse(data["available"])
+        self.assertIn("completionProvider", data["reason"])
+        self.assertEqual(data["items"], [])
+        self.assertEqual(self.records("completion"), [])
+
+    def test_remote_workspace_does_not_scan_locally(self) -> None:
+        session = self._session()
+        with mock.patch.object(session, "_is_remote_workspace", return_value=True):
+            data = session.lsp_workspace_symbols("ren.py", "helper")
+        self.assertFalse(data["available"])
+        self.assertEqual(data["symbols"], [])
+        self.assertNotEqual(data.get("degraded"), "local-scan")
+
+
+class CodeActionTests(LspTestCase):
+    """代码操作：只接受 `edit`，服务端 `command` 一律不执行（ADR-048）。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.manager_ = self.manager()
+        set_manager(self.manager_)
+
+    def _session(self) -> Session:
+        return Session(self.config(), client=FakeClient([]))
+
+    def _action_id(self, session: Session, title: str) -> str:
+        for item in session.lsp_actions("ren.py", 2, 3)["actions"]:
+            if item["title"] == title:
+                return item["id"]
+        raise AssertionError(f"没有找到代码操作：{title}")
+
+    def test_preview_then_apply_writes_edit_only(self) -> None:
+        session = self._session()
+        action_id = self._action_id(session, "修复：beta 改为 42")
+        preview = session.lsp_action_preview("ren.py", 2, 3, action_id)
+        self.assertTrue(preview["available"])
+        self.assertEqual(preview["edits"], 1)
+        self.assertEqual(preview["files"][0]["path"], "ren.py")
+        self.assertIn("+beta = 42", preview["files"][0]["diff"])
+        # 预览绝不落盘
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"),
+            "alpha = 1\nbeta = 2\ngamma = alpha\n",
+        )
+
+        applied = session.lsp_action_apply(preview["token"])
+        self.assertTrue(applied["changed"])
+        self.assertEqual(applied["paths"], ["ren.py"])
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"),
+            "alpha = 1\nbeta = 42\ngamma = alpha\n",
+        )
+        with self.assertRaises(ValueError):
+            session.lsp_action_apply(preview["token"])
+
+    def test_command_only_action_cannot_be_previewed(self) -> None:
+        session = self._session()
+        action_id = self._action_id(session, "整理导入")
+        with self.assertRaises(ValueError) as ctx:
+            session.lsp_action_preview("ren.py", 2, 3, action_id)
+        self.assertIn("安全策略", str(ctx.exception))
+
+    def test_mixed_action_ignores_command(self) -> None:
+        """`edit + command`：只应用文本编辑，并在响应里写明忽略了命令。"""
+        session = self._session()
+        action_id = self._action_id(session, "修复并执行")
+        preview = session.lsp_action_preview("ren.py", 2, 3, action_id)
+        self.assertIn("已忽略服务端命令", preview["notice"])
+        session.lsp_action_apply(preview["token"])
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"),
+            "first = 1\nbeta = 2\ngamma = alpha\n",
+        )
+
+    def test_disabled_action_is_rejected(self) -> None:
+        session = self._session()
+        action_id = self._action_id(session, "提取函数")
+        with self.assertRaises(ValueError) as ctx:
+            session.lsp_action_preview("ren.py", 2, 3, action_id)
+        self.assertIn("需要索引就绪", str(ctx.exception))
+
+    def test_expired_action_id_is_rejected(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            self._session().lsp_action_preview("ren.py", 2, 3, "deadbeef")
+        self.assertIn("已失效", str(ctx.exception))
+
+    def test_apply_rejects_stale_file(self) -> None:
+        session = self._session()
+        action_id = self._action_id(session, "修复：beta 改为 42")
+        preview = session.lsp_action_preview("ren.py", 2, 3, action_id)
+        (self.ws / "ren.py").write_text("someone else\n", encoding="utf-8", newline="")
+        with self.assertRaises(StaleFileError) as ctx:
+            session.lsp_action_apply(preview["token"])
+        self.assertIn("已被改动", str(ctx.exception))
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"), "someone else\n"
+        )
+
+    def test_apply_rejected_while_running(self) -> None:
+        session = self._session()
+        action_id = self._action_id(session, "修复：beta 改为 42")
+        preview = session.lsp_action_preview("ren.py", 2, 3, action_id)
+        session._state = "running"
+        try:
+            with self.assertRaises(BusyError):
+                session.lsp_action_apply(preview["token"])
+        finally:
+            session._state = "idle"
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"),
+            "alpha = 1\nbeta = 2\ngamma = alpha\n",
+        )
+
+    def test_audit_keeps_digest_not_title(self) -> None:
+        session = self._session()
+        title = "修复：beta 改为 42"
+        action_id = self._action_id(session, title)
+        preview = session.lsp_action_preview("ren.py", 2, 3, action_id)
+        session.lsp_action_apply(preview["token"])
+
+        lines = [
+            json.loads(line)
+            for line in session.agent.audit.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        entries = [entry for entry in lines if entry["event"].startswith("lsp.action.")]
+        self.assertEqual(
+            {entry["event"] for entry in entries},
+            {"lsp.action.preview", "lsp.action.apply"},
+        )
+        for entry in entries:
+            self.assertNotIn("beta", json.dumps(entry, ensure_ascii=False))
+        preview_entry = next(e for e in entries if e["event"] == "lsp.action.preview")
+        self.assertEqual(preview_entry["action_chars"], len(title))
+        self.assertTrue(preview_entry["action_digest"])
+        apply_entry = next(e for e in entries if e["event"] == "lsp.action.apply")
+        self.assertEqual(apply_entry["strategy"], "lsp-code-action")
+
+    def test_unknown_token_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self._session().lsp_action_apply("nonexistent")
+
+
+
 class DiagnosticsToolTests(unittest.TestCase):
     """`lsp_diagnostics` 只在真的有语言服务器时进工具清单。"""
 
@@ -805,6 +1820,172 @@ class LspHttpTests(LspTestCase):
         self.assertEqual(
             (self.ws / "ren.py").read_text(encoding="utf-8"),
             "delta = 1\nbeta = 2\ngamma = delta\n",
+        )
+
+
+    def test_completion_endpoint_and_trigger(self) -> None:
+        with self._get(
+            "/api/lsp/completion?path=ren.py&line=2&char=4&trigger=."
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["available"])
+        self.assertEqual(data["items"][0]["label"], "concat")
+        self.assertEqual(
+            self.records("completion")[-1]["context"],
+            {"triggerKind": 2, "triggerCharacter": "."},
+        )
+
+    def test_completion_bad_params_are_bad_request(self) -> None:
+        self.assertEqual(self._code("GET", "/api/lsp/completion"), 400)
+        self.assertEqual(
+            self._code("GET", "/api/lsp/completion?path=ren.py&line=x"), 400
+        )
+        self.assertEqual(
+            self._code("GET", "/api/lsp/completion?path=ren.py&char=x"), 400
+        )
+
+    def test_completion_long_trigger_is_ignored(self) -> None:
+        with self._get(
+            "/api/lsp/completion?path=ren.py&line=2&char=4&trigger=.."
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["available"])
+        self.assertEqual(
+            self.records("completion")[-1]["context"], {"triggerKind": 1}
+        )
+
+    def test_code_intel_missing_path_is_bad_request(self) -> None:
+        for endpoint in ("references", "symbols", "calls", "impact", "actions"):
+            self.assertEqual(self._code("GET", f"/api/lsp/{endpoint}"), 400)
+
+    def test_code_intel_bad_numbers_are_bad_request(self) -> None:
+        self.assertEqual(self._code("GET", "/api/lsp/references?path=ren.py&line=x"), 400)
+        self.assertEqual(self._code("GET", "/api/lsp/calls?path=ren.py&depth=x"), 400)
+
+    def test_code_intel_outside_path_is_forbidden(self) -> None:
+        self.assertEqual(self._code("GET", "/api/lsp/symbols?path=../outside.py"), 403)
+
+    def test_navigation_missing_path_is_bad_request(self) -> None:
+        for endpoint in ("implementation", "type-definition", "workspace-symbols"):
+            self.assertEqual(self._code("GET", f"/api/lsp/{endpoint}"), 400)
+
+    def test_navigation_bad_numbers_are_bad_request(self) -> None:
+        self.assertEqual(
+            self._code("GET", "/api/lsp/implementation?path=ren.py&line=x"), 400
+        )
+        self.assertEqual(
+            self._code("GET", "/api/lsp/type-definition?path=ren.py&char=x"), 400
+        )
+
+    def test_workspace_symbols_endpoint(self) -> None:
+        with self._get("/api/lsp/workspace-symbols?path=ren.py&query=help") as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["available"])
+        self.assertEqual([item["name"] for item in data["symbols"]], ["gamma", "helper"])
+
+    def test_implementation_and_type_endpoints(self) -> None:
+        with self._get("/api/lsp/implementation?path=ren.py&line=3&char=2") as response:
+            implementation = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(implementation["available"])
+        self.assertEqual(implementation["total"], 2)
+        with self._get("/api/lsp/type-definition?path=ren.py&line=2&char=4") as response:
+            type_definition = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(type_definition["locations"][0]["path"], "defs.py")
+
+    def test_quick_open_endpoint(self) -> None:
+        with self._get("/api/quick-open?query=target") as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["available"])
+        self.assertEqual(data["files"][0]["path"], "target.py")
+
+    def test_quick_open_empty_query_is_ok(self) -> None:
+        with self._get("/api/quick-open") as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["available"])
+        self.assertTrue(data["files"])
+
+    def test_reading_assist_endpoints(self) -> None:
+        with self._get("/api/lsp/hover?path=ren.py&line=2&char=4") as response:
+            hover = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(hover["available"])
+        self.assertEqual(hover["contents"][0]["kind"], "markdown")
+        with self._get("/api/lsp/signature?path=ren.py&line=2&char=4") as response:
+            signature = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(signature["activeParameter"], 1)
+        with self._get("/api/lsp/highlight?path=ren.py&line=2&char=4") as response:
+            highlight = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(highlight["ranges"][0]["line"], 2)
+
+    def test_reading_assist_bad_requests(self) -> None:
+        self.assertEqual(self._code("GET", "/api/lsp/hover"), 400)
+        self.assertEqual(
+            self._code("GET", "/api/lsp/signature?path=ren.py&line=x&char=1"), 400
+        )
+        self.assertEqual(self._code("GET", "/api/lsp/highlight"), 400)
+
+    def test_references_endpoint(self) -> None:
+        with self._get("/api/lsp/references?path=ren.py&line=2&char=4") as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["available"])
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["locations"][1]["path"], "ren.py")
+
+    def test_calls_endpoint_honours_depth_and_direction(self) -> None:
+        with self._get(
+            "/api/lsp/calls?path=ren.py&line=3&char=9&direction=out&depth=1"
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertEqual({item["name"] for item in data["nodes"]}, {"gamma", "delta"})
+
+    def test_actions_round_trip_over_http(self) -> None:
+        with self._get("/api/lsp/actions?path=ren.py&line=2&char=3") as response:
+            listing = json.loads(response.read().decode("utf-8"))
+        action = next(
+            item for item in listing["actions"] if item["title"] == "修复：beta 改为 42"
+        )
+        with self._post(
+            "/api/lsp/actions/preview",
+            {"path": "ren.py", "line": 2, "char": 3, "actionId": action["id"]},
+        ) as response:
+            preview = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(preview["available"])
+
+        with self._post("/api/lsp/actions/apply", {"token": preview["token"]}) as response:
+            applied = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(applied["changed"])
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"),
+            "alpha = 1\nbeta = 42\ngamma = alpha\n",
+        )
+
+    def test_actions_preview_missing_id_is_bad_request(self) -> None:
+        self.assertEqual(
+            self._code("POST", "/api/lsp/actions/preview", {"path": "ren.py"}), 400
+        )
+
+    def test_actions_apply_busy_is_conflict(self) -> None:
+        with self._get("/api/lsp/actions?path=ren.py&line=2&char=3") as response:
+            listing = json.loads(response.read().decode("utf-8"))
+        action = next(
+            item for item in listing["actions"] if item["title"] == "修复：beta 改为 42"
+        )
+        with self._post(
+            "/api/lsp/actions/preview",
+            {"path": "ren.py", "line": 2, "char": 3, "actionId": action["id"]},
+        ) as response:
+            preview = json.loads(response.read().decode("utf-8"))
+
+        self.host.session._state = "running"
+        try:
+            self.assertEqual(
+                self._code("POST", "/api/lsp/actions/apply", {"token": preview["token"]}),
+                409,
+            )
+        finally:
+            self.host.session._state = "idle"
+        self.assertEqual(
+            (self.ws / "ren.py").read_text(encoding="utf-8"),
+            "alpha = 1\nbeta = 2\ngamma = alpha\n",
         )
 
 

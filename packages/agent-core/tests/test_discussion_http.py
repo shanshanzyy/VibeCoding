@@ -29,7 +29,7 @@ from agent_core.host.store import SessionStore  # noqa: E402
 from agent_core.llm import ChatResponse  # noqa: E402
 from agent_core.tools.base import UNTRUSTED_BEGIN, UNTRUSTED_END  # noqa: E402
 
-TERMINAL = {"consensus", "no_consensus", "stopped", "failed", "interrupted"}
+TERMINAL = {"consensus", "majority", "no_consensus", "stopped", "failed", "interrupted"}
 
 
 class ScriptedClient:
@@ -73,6 +73,48 @@ def _json_turn(stance: str, points: list[str], **extra) -> str:
     payload = {"stance": stance, "points": points}
     payload.update(extra)
     return "我的发言。\n```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+def _decision_text(conclusion: str) -> str:
+    payload = {
+        "conclusion": conclusion,
+        "reasons": ["依据发言与证据"],
+        "disagreements": ["回滚未验证"],
+        "todos": ["补回滚测试"],
+        "risks": ["回滚缺失"],
+        "confidence": 0.55,
+    }
+    return "裁决如下。\n```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+def _plan_text() -> str:
+    """一段合法的角色规划 JSON（M35-A）。"""
+    return json.dumps(
+        {
+            "rationale": "限流需要算法与存储两类任务",
+            "participants": [
+                {
+                    "name": "限流算法",
+                    "role": "选择限流算法",
+                    "focus": "令牌桶与滑动窗口的取舍",
+                    "systemPrompt": "你负责限流算法。",
+                },
+                {
+                    "name": "计数存储",
+                    "role": "评估计数存储",
+                    "focus": "存储成本与并发一致性",
+                    "systemPrompt": "你负责计数存储。",
+                },
+            ],
+            "moderator": {
+                "name": "主持人",
+                "role": "归纳分歧并裁决",
+                "focus": "给出可执行结论",
+                "systemPrompt": "你负责主持。",
+            },
+        },
+        ensure_ascii=False,
+    )
 
 
 class DiscussionHttpTests(unittest.TestCase):
@@ -171,6 +213,7 @@ class DiscussionHttpTests(unittest.TestCase):
         checks = [
             ("GET", "/api/discussions", None),
             ("POST", "/api/discussions", {"topic": "x"}),
+            ("POST", "/api/discussions/plan", {"topic": "x"}),
             ("GET", "/api/discussions/abc", None),
             ("POST", "/api/discussions/abc/message", {"text": "x"}),
             ("POST", "/api/discussions/abc/resume", {}),
@@ -324,6 +367,50 @@ class DiscussionHttpTests(unittest.TestCase):
         self.assertNotIn("选一个实现方案", raw)
         self.assertNotIn("甲同意", raw)
 
+    def test_no_consensus_is_adjudicated_over_http(self) -> None:
+        """M36：未达成一致时主持人裁决出推荐答案；发言单次调用、整场耗时可读。"""
+        self._start(
+            client=ScriptedClient(
+                [
+                    _json_turn("agree", ["采用方案 A"]),
+                    _json_turn("disagree", ["方案 B 更稳"], rebuttals=["缺少回滚"]),
+                    _decision_text("推荐采用方案 A，并补回滚测试"),
+                ]
+            )
+        )
+        a, b, m = self._profiles()
+        status, payload = self._request(
+            "POST",
+            "/api/discussions",
+            {
+                "topic": "选一个实现方案",
+                "participants": [a, b],
+                "moderator": m,
+                "maxRounds": 1,
+                "requestId": "req-adjudicate",
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        discussion_id = payload["discussionId"]
+
+        final = self._wait_terminal(discussion_id)
+        self.assertEqual(final["state"], "no_consensus")
+        self.assertEqual(final["terminationReason"], "max_rounds")
+        # 裁决必须产出结构化结论，而不是只列分歧
+        self.assertIsNotNone(final.get("decision"))
+        self.assertIn("推荐采用方案 A", final["decision"]["conclusion"])
+        self.assertIn("裁决如下", final["finalAnswer"])
+        self.assertTrue(final["decision"]["risks"])
+        # 耗时落盘：2 次发言 + 1 次裁决 = 3 次模型调用，单次调用不跑工具循环
+        self.assertGreaterEqual(final["elapsedMs"], 0)
+        self.assertEqual(self.client.calls, 3)
+        finished = [
+            event for event in self._events()
+            if event["type"] == "discussion.finished"
+        ]
+        self.assertTrue(finished)
+        self.assertIn("elapsedMs", finished[-1])
+
     def test_request_id_is_idempotent(self) -> None:
         self._start()
         a, b, m = self._profiles()
@@ -474,6 +561,100 @@ class DiscussionHttpTests(unittest.TestCase):
             "POST", f"/api/discussions/{payload['discussionId']}/stop", {}
         )
         self.assertEqual(status, 400)
+
+    # ---- 按议题自动识别角色（M35-A）---------------------------------------
+    def test_plan_returns_roles_without_writing_any_file(self) -> None:
+        self._start(client=ScriptedClient([_plan_text()]))
+        status, payload = self._request(
+            "POST", "/api/discussions/plan", {"topic": "给上传接口加限流"}
+        )
+        self.assertEqual(status, 200, payload)
+        plan = payload["plan"]
+        self.assertEqual(plan["source"], "model")
+        self.assertEqual([p["id"] for p in plan["participants"]], ["auto-1", "auto-2"])
+        self.assertEqual(plan["participants"][0]["name"], "限流算法")
+        self.assertEqual(plan["moderator"]["id"], "auto-host")
+        # 不落盘：既不写档案，也不建讨论记录、不发讨论事件。
+        self.assertFalse((self.ws / ".vibe" / "agents.json").exists())
+        self.assertFalse(
+            [e for e in self._events() if str(e.get("type", "")).startswith("discussion.")]
+        )
+
+    def test_plan_requires_topic(self) -> None:
+        self._start()
+        status, payload = self._request("POST", "/api/discussions/plan", {"topic": " "})
+        self.assertEqual(status, 400)
+        self.assertIn("议题", payload["error"])
+
+    def test_plan_falls_back_to_rules_when_model_fails(self) -> None:
+        self._start(client=ScriptedClient([RuntimeError("boom")]))
+        status, payload = self._request(
+            "POST", "/api/discussions/plan", {"topic": "接口太慢，吞吐上不去"}
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["plan"]["source"], "rule")
+
+    def test_start_with_plan_runs_without_touching_agents_json(self) -> None:
+        raw = json.loads(_plan_text())
+        self._start(
+            client=ScriptedClient(
+                [
+                    _json_turn("agree", ["令牌桶更平滑"]),
+                    _json_turn("agree", ["同意令牌桶"]),
+                    _decision_text("采用令牌桶"),
+                ]
+            )
+        )
+        status, payload = self._request(
+            "POST",
+            "/api/discussions",
+            {
+                "topic": "给上传接口加限流",
+                "requestId": "req-plan-1",
+                "maxRounds": 1,
+                "plan": {
+                    "participants": [
+                        {"id": "auto-1", **raw["participants"][0]},
+                        {"id": "auto-2", **raw["participants"][1]},
+                    ],
+                    "moderator": {"id": "auto-host", **raw["moderator"]},
+                },
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        final = self._wait_terminal(payload["discussionId"])
+        snapshot = final.get("profileSnapshot") or {}
+        self.assertEqual(snapshot["auto-1"]["name"], "限流算法")
+        self.assertEqual(snapshot["auto-host"]["name"], "主持人")
+        self.assertFalse((self.ws / ".vibe" / "agents.json").exists())
+
+    def test_start_with_invalid_plan_is_400(self) -> None:
+        self._start()
+        cases = [
+            {"participants": [], "moderator": {"id": "auto-host", "name": "主持"}},
+            {
+                "participants": [
+                    {"id": "auto-1", "name": "甲"},
+                    {"id": "auto-2", "name": "甲"},
+                ],
+                "moderator": {"id": "auto-host", "name": "主持"},
+            },
+            {
+                "participants": [
+                    {"id": "auto-1", "name": "甲"},
+                    {"id": "auto-2", "name": "乙"},
+                ],
+                "moderator": {"id": "user-1", "name": "主持"},
+            },
+        ]
+        for index, plan in enumerate(cases):
+            status, payload = self._request(
+                "POST",
+                "/api/discussions",
+                {"topic": "x", "requestId": f"req-bad-plan-{index}", "plan": plan},
+            )
+            self.assertEqual(status, 400, payload)
+        self.assertFalse((self.ws / ".vibe" / "discussions").exists())
 
     # ---- 结论出口（E）------------------------------------------------------
     def _run_discussion(self) -> tuple[str, str]:

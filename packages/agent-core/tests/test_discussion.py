@@ -13,12 +13,18 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 os.environ.setdefault("VIBE_MEMORY", "0")
 
 from agent_core.agents.bus import DiscussionBus  # noqa: E402
+from agent_core.agents.context_pack import (  # noqa: E402
+    build_context_pack,
+    resolve_evidence_ids,
+)
+from agent_core.agents.store import default_store_path  # noqa: E402
 from agent_core.agents.discussion import (  # noqa: E402
     Discussion,
     DiscussionEngine,
@@ -813,3 +819,553 @@ class BudgetAndSummaryTests(DiscussionHarness):
         self.assertIn("max_rounds", captured[-1])
         self.assertIn("缺少回滚", captured[-1])
         self.assertTrue(result.disagreements)
+
+
+class ExtraProfileTests(DiscussionHarness):
+    """M35-A：按议题识别的临时角色可注入，且只随快照还原。"""
+
+    def _extra(self) -> list[AgentProfile]:
+        return [
+            AgentProfile(
+                id="auto-1", name="限流算法", role="选择限流算法",
+                system_prompt="你负责限流算法。",
+            ),
+            AgentProfile(
+                id="auto-2", name="存储与并发", role="评估计数存储",
+                system_prompt="你负责存储与并发。",
+            ),
+            AgentProfile(
+                id="auto-host", name="主持人", role="归纳分歧并裁决",
+                system_prompt="你负责主持。",
+            ),
+        ]
+
+    def test_extra_profiles_can_speak_and_are_snapshotted(self) -> None:
+        engine, _ = self._engine(
+            [
+                _json_turn("agree", ["用令牌桶"]),
+                _json_turn("agree", ["同意令牌桶"]),
+                "结论：采用令牌桶。",
+            ]
+        )
+        discussion = self._start(
+            engine,
+            participants=["auto-1", "auto-2"],
+            moderator="auto-host",
+            extra_profiles=self._extra(),
+        )
+        self.assertEqual(discussion.final_answer, "结论：采用令牌桶。")
+        self.assertEqual([turn.agent_id for turn in discussion.turns], ["auto-1", "auto-2"])
+        self.assertEqual(discussion.profile_snapshot["auto-1"]["name"], "限流算法")
+        self.assertEqual(discussion.profile_snapshot["auto-host"]["name"], "主持人")
+
+    def test_resume_restores_extra_profiles_from_snapshot(self) -> None:
+        engine, _ = self._engine(
+            [
+                _json_turn("agree", ["用令牌桶"]),
+                _json_turn("agree", ["同意令牌桶"]),
+                "结论：采用令牌桶。",
+            ]
+        )
+        discussion = self._start(
+            engine,
+            participants=["auto-1", "auto-2"],
+            moderator="auto-host",
+            extra_profiles=self._extra(),
+        )
+        store = DiscussionStore(self.ws)
+        record = store.load(discussion.id)
+        record.state = "interrupted"
+        record.termination_reason = "interrupted"
+        store.save(record)
+
+        # 新引擎的档案库里没有任何 auto-*：只能靠快照还原。
+        resumed = DiscussionEngine(
+            self._config(), [], ScriptedClient([_json_turn("agree", ["补充"])])
+        )
+        resumed.resume(discussion.id)
+        self.assertEqual(resumed.profiles["auto-1"].name, "限流算法")
+        self.assertEqual(resumed.profiles["auto-host"].role, "归纳分歧并裁决")
+
+    def test_seed_helper_is_gone(self) -> None:
+        """默认三角色不再播种：连辅助函数都不再导出。"""
+        import agent_core.agents.store as store_module
+
+        self.assertFalse(hasattr(store_module, "seed_default_profiles"))
+        self.assertEqual(default_store_path(self.ws).name, "agents.json")
+        self.assertFalse(default_store_path(self.ws).exists())
+
+
+class ContextPackTests(DiscussionHarness):
+    """M31-B：共同事实包与 evidenceId。"""
+
+    def test_builds_items_with_stable_ids(self):
+        pack = build_context_pack(self.ws, "采用方案 A")
+        self.assertTrue(pack.items)
+        self.assertIn("notes.md", [item.path for item in pack.items])
+        first = pack.items[0]
+        self.assertTrue(first.evidence_id.startswith("ev-"))
+        again = build_context_pack(self.ws, "采用方案 A")
+        self.assertEqual(
+            [item.evidence_id for item in pack.items],
+            [item.evidence_id for item in again.items],
+        )
+        self.assertIn("共同事实包", pack.render())
+
+    def test_attachment_escape_is_rejected(self):
+        outside = self.ws.parent / "secret.txt"
+        outside.write_text("绝不能带进事实包\n", encoding="utf-8")
+        pack = build_context_pack(self.ws, "secret", ["../secret.txt"])
+        self.assertFalse(any("secret" in item.path for item in pack.items))
+
+    def test_unknown_evidence_id_is_unverified(self):
+        pack = build_context_pack(self.ws, "采用方案 A")
+        resolved, unknown = resolve_evidence_ids(["ev-nope"], pack)
+        self.assertEqual(unknown, ["ev-nope"])
+        self.assertFalse(resolved[0].verified)
+        good = pack.items[0].evidence_id
+        resolved, unknown = resolve_evidence_ids([good], pack)
+        self.assertEqual(unknown, [])
+        self.assertTrue(resolved[0].verified)
+
+
+class StructuredTurnTests(DiscussionHarness):
+    """M31-C：claim / reasoning / evidenceIds / confidence。"""
+
+    def test_parse_new_fields(self):
+        parsed = parse_turn(
+            _json_turn(
+                "agree",
+                ["采用 A"],
+                claim="采用方案 A",
+                reasoning=["改动小", "可回滚"],
+                evidenceIds=["ev-12345678"],
+                confidence=0.83,
+            )
+        )
+        self.assertEqual(parsed.claim, "采用方案 A")
+        self.assertEqual(parsed.reasoning, ["改动小", "可回滚"])
+        self.assertEqual(parsed.evidence_ids, ["ev-12345678"])
+        self.assertAlmostEqual(parsed.confidence, 0.83)
+
+    def test_fact_claim_without_evidence_is_unsupported(self):
+        engine, _ = self._engine(
+            [
+                _json_turn("agree", ["直接上线"], claim="直接上线", confidence=0.9),
+                _json_turn("agree", ["同意"], claim="同意", confidence=0.8),
+                "汇总",
+            ]
+        )
+        discussion = self._start(engine)
+        self.assertTrue(discussion.turns[0].unsupported)
+        self.assertEqual(discussion.turns[0].claim, "直接上线")
+
+
+class _ThreeAgentHarness(DiscussionHarness):
+    def _engine3(self, steps, **config_overrides):
+        client = ScriptedClient(steps)
+        overrides = {"multi_agent_parallel_first_round": False}
+        overrides.update(config_overrides)
+        config = Config.load(
+            self.ws,
+            multi_agent_enabled=True,
+            audit_enabled=False,
+            **overrides,
+        )
+        profiles = [
+            AgentProfile(id="a", name="甲", role="架构师", system_prompt="你关注结构。"),
+            AgentProfile(id="b", name="乙", role="审查员", system_prompt="你关注风险。"),
+            AgentProfile(id="c", name="丙", role="务实派", system_prompt="你关注落地。"),
+            AgentProfile(id="m", name="主持", role="会议主持人", system_prompt="保持中立。"),
+        ]
+        return DiscussionEngine(config, profiles, client), client
+
+    def _start3(self, engine, **overrides):
+        params = dict(
+            topic="选一个实现方案",
+            participants=["a", "b", "c"],
+            moderator="m",
+            max_rounds=2,
+            discussion_id="d1",
+        )
+        params.update(overrides)
+        return engine.start(**params)
+
+
+class WeightedVoteTests(_ThreeAgentHarness):
+    """M31-D：加权收敛产出 consensus / majority / no_consensus。"""
+
+    def test_two_against_one_is_majority(self):
+        engine, _ = self._engine3(
+            [
+                _json_turn("agree", ["A 方案"], claimType="judgment", confidence=0.9),
+                _json_turn("agree", ["A 也行"], claimType="judgment", confidence=0.8),
+                _json_turn("agree", ["C 方案"], claimType="judgment", confidence=0.5),
+                _json_turn(
+                    "agree", ["确认 A"], proposalId="d1/r1/a",
+                    claimType="judgment", confidence=0.9,
+                ),
+                _json_turn(
+                    "agree", ["同意 A"], proposalId="d1/r1/a",
+                    claimType="judgment", confidence=0.8,
+                ),
+                _json_turn(
+                    "agree", ["保留 C"], proposalId="d1/r1/c",
+                    claimType="judgment", confidence=0.5,
+                ),
+                "最终结论：多数支持 A。",
+            ]
+        )
+        discussion = self._start3(engine)
+        self.assertEqual(discussion.state, "majority")
+        self.assertEqual(discussion.termination_reason, "majority")
+        self.assertEqual(discussion.vote["winner"], "d1/r1/a")
+        self.assertGreaterEqual(discussion.vote["share"], 0.6)
+        self.assertIsNotNone(discussion.decision)
+        self.assertEqual(discussion.decision.state, "majority")
+        self.assertTrue(discussion.decision.degraded)
+
+    def test_evidence_weight_can_outvote_headcount(self):
+        verified = [{"path": "notes.md", "line": 1, "quote": "关键结论：采用方案 A。"}]
+        engine, _ = self._engine3(
+            [
+                _json_turn("agree", ["A 方案"], claimType="fact", confidence=0.2),
+                _json_turn("agree", ["B 方案"], claimType="fact", confidence=0.2),
+                _json_turn("agree", ["先验证"], claimType="fact", confidence=0.9),
+                _json_turn(
+                    "agree", ["仍选 A"], proposalId="d1/r1/a",
+                    claimType="fact", confidence=0.2,
+                ),
+                _json_turn(
+                    "agree", ["仍选 B"], proposalId="d1/r1/b",
+                    claimType="fact", confidence=0.2,
+                ),
+                _json_turn(
+                    "agree", ["按证据先验证"], proposalId="d1/r1/c",
+                    claimType="fact", confidence=0.9, evidence=verified,
+                ),
+                "最终结论：按证据多数通过。",
+            ]
+        )
+        discussion = self._start3(engine)
+        self.assertEqual(discussion.state, "majority")
+        self.assertEqual(discussion.vote["winner"], "d1/r1/c")
+        self.assertGreater(discussion.vote["share"], 0.6)
+
+
+class TargetedIssueTests(_ThreeAgentHarness):
+    """M31-C：第 2 轮只追问 Top-2 未解决分歧。"""
+
+    def test_second_round_prompt_contains_top_two_issues(self):
+        engine, client = self._engine3(
+            [
+                _json_turn("disagree", ["甲说"], rebuttals=["风险一", "成本一"]),
+                _json_turn("disagree", ["乙说"], rebuttals=["风险二", "成本二"]),
+                _json_turn("disagree", ["丙说"], rebuttals=["风险三", "成本三"]),
+                _json_turn("disagree", ["仍在"], rebuttals=["未解决"]),
+                _json_turn("disagree", ["仍在"], rebuttals=["未解决"]),
+                _json_turn("disagree", ["仍在"], rebuttals=["未解决"]),
+                "汇总",
+            ]
+        )
+        captured = []
+        original = client.chat
+        client.chat = lambda messages, **kw: (
+            captured.append(json.dumps(messages, ensure_ascii=False))
+            or original(messages, **kw)
+        )
+        discussion = self._start3(engine)
+        self.assertEqual(len(discussion.targeted_issues), 2)
+        targeted_prompts = [text for text in captured if "本轮定向质询" in text]
+        self.assertEqual(len(targeted_prompts), 3)
+        for text in targeted_prompts:
+            for issue in discussion.targeted_issues:
+                self.assertIn(issue["id"], text)
+
+
+class InterjectionTargetTests(_ThreeAgentHarness):
+    """M31-E：@名称 只投递给被点名者。"""
+
+    def test_mention_only_delivers_to_target(self):
+        engine, _ = self._engine3(
+            [
+                _json_turn("agree", ["甲说"]),
+                _json_turn("agree", ["乙说"]),
+                _json_turn("agree", ["丙说"]),
+                "汇总",
+            ]
+        )
+
+        def on_event(event):
+            if event.get("type") == "turn.done":
+                turn = event.get("turn")
+                if turn is not None and turn.agent_id == "a":
+                    engine.interject("@乙 请回答我")
+
+        engine.on_event = on_event
+        discussion = self._start3(engine, max_rounds=1)
+        self.assertEqual(len(discussion.user_messages), 1)
+        record = discussion.user_messages[0]
+        self.assertEqual(record["targets"], ["b"])
+        self.assertEqual(record["deliveredTo"], ["b"])
+        self.assertTrue(record["delivered"])
+
+
+class _BarrierClient:
+    """三位参与者必须同时进入模型调用，否则 2 秒后闸门报错。"""
+
+    supports_native_tools = True
+
+    def __init__(self, expected: int) -> None:
+        self.barrier = threading.Barrier(expected, timeout=2)
+        self.calls = 0
+        self.lock = threading.Lock()
+
+    def chat(self, messages, tools=None, temperature=None):
+        with self.lock:
+            self.calls += 1
+        self.barrier.wait()
+        return ChatResponse(content=_json_turn("agree", ["并行发言"], claimType="judgment"))
+
+
+class ParallelFirstRoundTests(_ThreeAgentHarness):
+    """M31-C：≥3 位参与者时首轮并行（2 人仍串行）。"""
+
+    def test_three_participants_run_in_parallel(self):
+        client = _BarrierClient(3)
+        config = Config.load(self.ws, multi_agent_enabled=True, audit_enabled=False)
+        profiles = [
+            AgentProfile(id="a", name="甲", role="架构师", system_prompt="你关注结构。"),
+            AgentProfile(id="b", name="乙", role="审查员", system_prompt="你关注风险。"),
+            AgentProfile(id="c", name="丙", role="务实派", system_prompt="你关注落地。"),
+            AgentProfile(id="m", name="主持", role="会议主持人", system_prompt="保持中立。"),
+        ]
+        engine = DiscussionEngine(config, profiles, client)
+        discussion = engine.start(
+            topic="并行验证",
+            participants=["a", "b", "c"],
+            moderator="m",
+            max_rounds=1,
+            discussion_id="d2",
+        )
+        # 3 次发言 + 1 次主持人汇总
+        self.assertGreaterEqual(client.calls, 3)
+        self.assertTrue(all(turn.ok for turn in discussion.turns))
+        self.assertEqual(len(discussion.turns), 3)
+
+
+def _decision_text(conclusion: str, **extra: object) -> str:
+    payload = {
+        "conclusion": conclusion,
+        "reasons": ["发言与证据支持该方案"],
+        "disagreements": ["回滚未验证"],
+        "todos": ["补充回滚测试"],
+        "risks": ["回滚缺失"],
+        "confidence": 0.55,
+    }
+    payload.update(extra)
+    return "裁决如下。\n```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+class SpeedControlTests(_ThreeAgentHarness):
+    """M36：发言默认单次调用、第 2 轮也可并行。"""
+
+    def test_new_multi_agent_defaults(self) -> None:
+        config = Config.load(self.ws)
+        self.assertEqual(config.multi_agent_turn_iterations, 1)
+        self.assertTrue(config.multi_agent_parallel_rounds)
+
+    def test_parallel_predicate_covers_later_rounds(self) -> None:
+        engine, _ = self._engine([])
+        self.assertTrue(engine._should_run_parallel(1, ["a", "b", "c"]))
+        self.assertTrue(engine._should_run_parallel(2, ["a", "b", "c"]))
+        # 2 人讨论始终串行
+        self.assertFalse(engine._should_run_parallel(1, ["a", "b"]))
+        self.assertFalse(engine._should_run_parallel(2, ["a", "b"]))
+
+    def test_second_round_parallel_can_be_disabled(self) -> None:
+        config = Config.load(
+            self.ws,
+            multi_agent_enabled=True,
+            audit_enabled=False,
+            multi_agent_parallel_rounds=False,
+        )
+        engine = DiscussionEngine(config, _profiles(), ScriptedClient([]))
+        self.assertTrue(engine._should_run_parallel(1, ["a", "b", "c"]))
+        self.assertFalse(engine._should_run_parallel(2, ["a", "b", "c"]))
+
+    def test_second_round_uses_parallel_runner(self) -> None:
+        engine, _ = self._engine3(
+            [
+                _json_turn("agree", ["方案 A"], claimType="judgment"),
+                _json_turn("agree", ["方案 A"], claimType="judgment"),
+                _json_turn("agree", ["方案 A"], claimType="judgment"),
+                _json_turn("agree", ["方案 A"], claimType="judgment"),
+                _json_turn("agree", ["方案 A"], claimType="judgment"),
+                _json_turn("agree", ["方案 A"], claimType="judgment"),
+                "最终结论：达成一致。",
+            ],
+            multi_agent_parallel_first_round=True,
+            multi_agent_parallel_rounds=True,
+        )
+        seen: list[int] = []
+        original = engine._run_round_parallel
+
+        def wrapped(discussion, round_no, order):
+            seen.append(round_no)
+            return original(discussion, round_no, order)
+
+        engine._run_round_parallel = wrapped  # type: ignore[assignment]
+        self._start3(engine)
+        self.assertEqual(seen, [1, 2])
+
+    def test_turn_iterations_default_and_clamped(self) -> None:
+        engine, _ = self._engine([])
+        self.assertEqual(engine._turn_iterations_limit(), 1)
+        for raw, expected in ((9, 4), (0, 1), (2, 2)):
+            config = Config.load(
+                self.ws,
+                multi_agent_enabled=True,
+                audit_enabled=False,
+                multi_agent_turn_iterations=raw,
+            )
+            other = DiscussionEngine(config, _profiles(), ScriptedClient([]))
+            self.assertEqual(other._turn_iterations_limit(), expected)
+
+    def test_turn_iterations_env_is_clamped(self) -> None:
+        import os
+
+        key = "VIBE_MULTI_AGENT_TURN_ITERATIONS"
+        old = os.environ.get(key)
+        try:
+            os.environ[key] = "9"
+            self.assertEqual(Config.load(self.ws).multi_agent_turn_iterations, 4)
+            os.environ[key] = "0"
+            self.assertEqual(Config.load(self.ws).multi_agent_turn_iterations, 1)
+        finally:
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+    def test_speaker_without_tools_when_single_call(self) -> None:
+        from agent_core.agents.discussion import _speaker_system_prompt
+
+        prompt = _speaker_system_prompt(
+            _profiles()[0], str(self.ws), allow_tools=False
+        )
+        self.assertIn("不提供工具查证", prompt)
+        self.assertNotIn("可以使用只读工具", prompt)
+
+
+class ConvergenceRelaxTests(DiscussionHarness):
+    """M36：未决 issue 不再阻断共识/多数，交给结论展示。"""
+
+    def _confirmation(self, proposal: str, **extra):
+        # 立场从 disagree 改为 agree 必须写 changedBy，否则按规则降级为 unknown。
+        return _json_turn(
+            "agree", ["采用已有方案"], proposalId=proposal,
+            claimType="judgment", changedBy=["已补充回滚方案"], **extra,
+        )
+
+    def test_open_issue_does_not_block_consensus(self) -> None:
+        engine, _ = self._engine([
+            _json_turn("agree", ["方案 A"]),
+            _json_turn("disagree", ["但缺少回滚"], rebuttals=["缺少回滚"]),
+            self._confirmation("fixed/r1/a"),
+            self._confirmation("fixed/r1/a"),
+            "最终结论：达成一致。",
+        ])
+        result = self._start(engine, discussion_id="fixed", max_rounds=2)
+        self.assertEqual(result.state, "consensus")
+        self.assertEqual(result.termination_reason, "unanimous")
+        self.assertEqual(result.issues()[0]["state"], "open")
+
+    def test_open_issue_does_not_block_majority(self) -> None:
+        verified = [{"path": "notes.md", "line": 1, "quote": "关键结论：采用方案 A。"}]
+        engine, _ = self._engine([
+            _json_turn("agree", ["方案 A"]),
+            _json_turn("disagree", ["方案 B 更稳"], rebuttals=["缺少回滚"]),
+            _json_turn(
+                "agree", ["有据可依"], proposalId="fixed/r1/a",
+                claimType="fact", evidence=verified,
+            ),
+            _json_turn(
+                "disagree", ["仍然担心"], proposalId="fixed/r2/b",
+                claimType="judgment",
+            ),
+            "最终结论：多数支持 A。",
+        ])
+        result = self._start(engine, discussion_id="fixed", max_rounds=2)
+        self.assertEqual(result.state, "majority")
+        self.assertEqual(result.termination_reason, "majority")
+        self.assertTrue(any("回滚" in item for item in result.disagreements))
+
+
+class EvidenceWeightTests(DiscussionHarness):
+    def test_judgment_weight_is_reduced(self) -> None:
+        from agent_core.agents.discussion import Turn
+
+        judgment = Turn("t1", "a", 1, claim_type="judgment")
+        unverified = Turn("t2", "a", 1, claim_type="fact")
+        verified = Turn(
+            "t3", "a", 1, claim_type="fact",
+            evidence=[Evidence("notes.md", 1, "关键结论：采用方案 A。", verified=True)],
+        )
+        self.assertAlmostEqual(DiscussionEngine._evidence_factor(judgment), 0.6)
+        self.assertAlmostEqual(DiscussionEngine._evidence_factor(unverified), 0.4)
+        self.assertAlmostEqual(DiscussionEngine._evidence_factor(verified), 1.0)
+
+
+class AdjudicationTests(DiscussionHarness):
+    def test_no_consensus_is_adjudicated(self) -> None:
+        engine, _ = self._engine([
+            _json_turn("agree", ["采用方案 A"]),
+            _json_turn("disagree", ["方案 B 更稳"], rebuttals=["缺少回滚"]),
+            _decision_text("推荐采用方案 A，并补回滚测试"),
+        ])
+        result = self._start(engine, max_rounds=1)
+        self.assertEqual(result.state, "no_consensus")
+        self.assertIsNotNone(result.decision)
+        self.assertIn("推荐采用方案 A", result.decision.conclusion)
+        self.assertIn("裁决如下", result.final_answer)
+        self.assertTrue(result.decision.risks)
+        self.assertFalse(result.summary_degraded)
+
+    def test_consensus_still_summarizes_not_adjudicates(self) -> None:
+        engine, client = self._engine([
+            _json_turn("agree", ["方案 A"]),
+            _json_turn("agree", ["方案 B"]),
+            _json_turn("agree", ["方案 A"], proposalId="fixed/r1/a", claimType="judgment"),
+            _json_turn("agree", ["方案 A"], proposalId="fixed/r1/a", claimType="judgment"),
+            _decision_text("达成一致：方案 A"),
+        ])
+        captured: list[str] = []
+        original = client.chat
+
+        def chat(messages, **kwargs):
+            captured.append(str(messages))
+            return original(messages, **kwargs)
+
+        client.chat = chat  # type: ignore[assignment]
+        result = self._start(engine, discussion_id="fixed", max_rounds=2)
+        self.assertEqual(result.state, "consensus")
+        self.assertNotIn("请以主持人身份裁决", captured[-1])
+        self.assertIn("如实汇总", captured[-1])
+
+    def test_finished_event_reports_elapsed_ms(self) -> None:
+        events: list[dict] = []
+        engine, _ = self._engine(
+            [
+                _json_turn("agree", ["方案 A"]),
+                _json_turn("agree", ["同意"]),
+                "最终结论：达成一致。",
+            ],
+            on_event=events.append,
+        )
+        self._start(engine)
+        finished = [ev for ev in events if ev.get("type") == "discussion.finished"]
+        self.assertTrue(finished)
+        self.assertIn("elapsedMs", finished[-1])
+        self.assertGreaterEqual(finished[-1]["elapsedMs"], 0)
+

@@ -193,6 +193,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="桌面端打包冒烟（D1.2）")
     parser.add_argument("--dist", help="分发目录（默认 dist/desktop 下最新）")
     parser.add_argument("--build", action="store_true", help="先重新打包再冒烟")
+    parser.add_argument(
+        "--require-update-pubkey",
+        action="store_true",
+        help="产物必须内置更新公钥（发行版流水线应带上；本地开发包可省略）",
+    )
     args = parser.parse_args(argv)
 
     if args.build:
@@ -211,6 +216,23 @@ def main(argv: list[str] | None = None) -> int:
     if stamped["core"] != __version__:
         raise SystemExit(f"产物版本 {stamped['core']} 与核心版本 {__version__} 不一致")
     print(f"产物版本: {stamped['core']}（与核心 {__version__} 一致）")
+
+    # 更新信任锚：没有内置公钥的发行版，客户端「检查更新」会 fail-closed 失败。
+    if str(AGENT_CORE) not in sys.path:
+        sys.path.insert(0, str(AGENT_CORE))
+    from agent_core.update.keys import builtin_pubkey
+
+    embedded = builtin_pubkey()
+    if embedded is None:
+        message = (
+            "产物没有内置更新公钥：客户端「检查更新」会 fail-closed 失败。"
+            "请用 build_desktop.py --update-pubkey <pubkey.json> 重新打包。"
+        )
+        if args.require_update_pubkey:
+            raise SystemExit(message)
+        print(f"[警告] {message}")
+    else:
+        print(f"内置更新公钥: kid={embedded['kid']}")
 
     tmp = Path(tempfile.mkdtemp(prefix="vibe_d1_"))
     workspace = tmp / "workspace"

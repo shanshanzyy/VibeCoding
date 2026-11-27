@@ -30,6 +30,7 @@ from agent_core.agents.profile import (  # noqa: E402
     validate_profile,
 )
 from agent_core.agents.store import (  # noqa: E402
+    _LEGACY_SEED_AGENTS,
     AgentStore,
     default_store_path,
     store_path_for,
@@ -197,6 +198,65 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store_b.list(), [])
         self.assertFalse((other / ".vibe" / "agents.json").exists())
 
+    def _write_legacy_seed_file(self, mutate=None) -> Path:
+        path = default_store_path(self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        agents = []
+        for seed in _LEGACY_SEED_AGENTS:
+            entry = {
+                "id": seed["id"],
+                "name": seed["name"],
+                "role": seed["role"],
+                "systemPrompt": seed["system_prompt"],
+                "tools": list(seed["tools"]),
+                "enabled": True,
+                "backend": {"kind": "builtin", "ref": ""},
+            }
+            if mutate is not None:
+                mutate(entry)
+            agents.append(entry)
+        path.write_text(
+            json.dumps({"version": 1, "agents": agents}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_legacy_seed_profiles_are_cleaned_on_load(self) -> None:
+        """旧版播种残留：载入时移除并落盘，让「按议题自动识别」成为默认。"""
+        path = self._write_legacy_seed_file()
+        store = AgentStore.load(path)
+        self.assertEqual(store.list(), [])
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["agents"], [])
+
+    def test_cleanup_keeps_modified_and_user_profiles(self) -> None:
+        """只删「完全一致」的旧默认；改过提示词或自建的一律保留。"""
+
+        def mutate(entry) -> None:
+            if entry["id"] == "architect":
+                entry["systemPrompt"] = "我改过的提示词"
+
+        path = self._write_legacy_seed_file(mutate)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["agents"].append(
+            {"id": "mine", "name": "我的角色", "systemPrompt": "自定义"}
+        )
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        store = AgentStore.load(path)
+        self.assertEqual(sorted(item.id for item in store.list()), ["architect", "mine"])
+
+    def test_cleanup_keeps_legacy_profile_with_changed_enabled(self) -> None:
+        """只改了启用开关也算用户意图，不能当作播种残留删掉。"""
+
+        def mutate(entry) -> None:
+            if entry["id"] == "pragmatist":
+                entry["enabled"] = False
+
+        path = self._write_legacy_seed_file(mutate)
+        store = AgentStore.load(path)
+        self.assertEqual([item.id for item in store.list()], ["pragmatist"])
+
     def test_atomic_write_retries_transient_permission_error(self) -> None:
         """Windows 上「读者正打开着目标文件」会让 os.replace 抛 PermissionError。
 
@@ -284,12 +344,14 @@ class AgentApiTests(unittest.TestCase):
         self.assertFalse((self.ws / ".vibe" / "agents.json").exists())
 
     # ---- 正常路径 ---------------------------------------------------------
-    def test_list_is_empty_before_creation(self) -> None:
+    def test_list_does_not_seed_default_roles(self) -> None:
+        """M35-A：角色按议题自动识别，空档案库不再被塞入内置三角色。"""
         self._start(enabled=True)
         status, payload = self._request("GET", "/api/agents")
         self.assertEqual(status, 200)
         self.assertTrue(payload["enabled"])
         self.assertEqual(payload["agents"], [])
+        self.assertFalse((self.ws / ".vibe" / "agents.json").exists())
         self.assertTrue(payload["tools"])
 
     def test_create_list_update_delete(self) -> None:

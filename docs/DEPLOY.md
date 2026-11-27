@@ -4,7 +4,7 @@
 |---|---|
 | 版本 | v1.0（2026-10-13） |
 | 目标形态 | **一台内网 Windows 机器**跑一个治理面进程，同事各自的本机客户端（桌面端 / CLI）连到它 |
-| 部署方式 | 沿用项目定档「**拷目录 + 环境变量**」；**不落 `infra/docker-compose.yml` / K8s 清单**（切换条件见 [server README §边界](../apps/server/README.md)） |
+| 部署方式 | 沿用项目定档「**拷目录 + 环境变量**」；单机不落 `infra/docker-compose.yml`。需要多实例时用 `infra/k8s/`（清单 + [DRILL.md](../infra/k8s/DRILL.md) 实测清单，切换条件见 §11 与 [server README §边界](../apps/server/README.md)） |
 | 对应代码 | `apps/server`（治理面，`python -m vibe_server`）、`packages/agent-core`（客户端接入） |
 | 前置文档 | [服务端 README](../apps/server/README.md)（配置项 / 接口 / 安全模型）、[M4-OPS-PLAN.md](M4-OPS-PLAN.md)（监控告警 / 高可用） |
 
@@ -367,7 +367,47 @@ schtasks /Run /TN "VibeGovernance"                      # 起
 
 ---
 
-## 10. 排障速查
+## 10. 客户端更新发布
+
+链路与清单字段见 [UPDATE.md](UPDATE.md)。运维只需要记住三步：
+
+**① 出安装包**（版本号唯一真源是 `agent_core/__init__.py`）：
+
+```powershell
+python packages\agent-core\scripts\build_desktop.py --installer
+```
+
+**② 发布到治理面**（签名在服务端完成，私钥不出治理面进程）：
+
+```powershell
+python packages\agent-core\scripts\release_client.py `
+    --server http://127.0.0.1:8787 --token <release:write 的 accessToken> `
+    --url https://dl.example.com/VibeAgent-Setup-<版本>.exe `
+    --channel stable --notes "修复协作面板"
+```
+
+先加 `--dry-run` 预演，它只算 `sha256` 并打印将提交的字段，不发写请求。
+灰度用 `--rollout 20`，强制更新用 `--mandatory` 或 `--min-version`；
+反悔用 `POST /api/v1/client/releases/revoke`。
+
+**③ 让客户端能验签**：把治理面的公钥注入发行版，否则客户端
+「检查更新」会 **fail-closed 失败**（不是跳过验签）：
+
+```powershell
+python packages\agent-core\scripts\release_client.py `
+    --server http://127.0.0.1:8787 --token <token> --pubkey-out D:\keys\update-pubkey.json
+python packages\agent-core\scripts\build_desktop.py --backend `
+    --update-pubkey D:\keys\update-pubkey.json
+python packages\agent-core\scripts\e2e_package.py --require-update-pubkey
+```
+
+**内网无治理面**时用本地镜像：`release_client.py --local \\fileserver\vibe-mirror`
+生成 `<基址>/<通道>/manifest.json` + 安装包，客户端用
+`VIBE_UPDATE_URL` 指过去即可（清单仍来自治理面签名，镜像只负责搬运）。
+
+---
+
+## 11. 排障速查
 
 | 症状 | 多半是 |
 |---|---|
@@ -387,11 +427,13 @@ schtasks /Run /TN "VibeGovernance"                      # 起
 
 ## 11. 明确没做的（边界）
 
-- **不落 `infra/docker-compose.yml` / K8s 清单**：当前「一台机器、几十个人」用
-  「拷目录 + 环境变量」已够。切换条件 = 需要多实例共享配额/限流状态，或需要
-  滑动窗口限流（见 [M4-OPS-PLAN.md](M4-OPS-PLAN.md) §5.4）。
-- **不做多实例**（本手册是单机形态）：多实例需要共享 PG + 统一 `JWT_SECRET` +
-  TLS/来源 IP 三条硬门槛齐备（代码已就绪，见 [M4+-PLAN.md](M4+-PLAN.md)）。
+- **单机形态不落 `infra/docker-compose.yml`**：当前「一台机器、几十个人」用
+  「拷目录 + 环境变量」已够。**需要多实例共享配额/限流状态时**，用已落盘的
+  `infra/k8s/` 高可用清单（M35-H3，步骤见 `infra/k8s/README.md`，集群实测清单见
+  `infra/k8s/DRILL.md`）；它要求共享 PG +
+  统一 `JWT_SECRET` + Ingress 终止 TLS 三条硬门槛齐备，缺一即拒绝启动。
+- **多实例仍要过三条硬门槛**：共享 PG + 统一 `JWT_SECRET` + TLS/来源 IP
+  （代码已就绪，见 [M4+-PLAN.md](M4+-PLAN.md) 与 [infra/k8s/README.md](../infra/k8s/README.md)）。
 - **OIDC 未对过真实 IdP**：协议层已被假 IdP 逐条测住，接公司 IdP 的登记清单见
   [server README §OIDC](../apps/server/README.md)。想用 SSO 就走它，否则走邀请码。
 - **`SECRETS_PROVIDER=vault` 未验证**：内网无 Vault，以 `file` 为准。

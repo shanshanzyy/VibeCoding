@@ -27,22 +27,15 @@ from __future__ import annotations
 
 from .. import gitinfo
 from ..errors import ToolError
+from ..review import (
+    CONTEXT_LINES as _CONTEXT_LINES,
+    PER_FILE_LIMIT as _PER_FILE_LIMIT,
+    TOTAL_LIMIT as _TOTAL_LIMIT,
+    changed_paths as _changed_paths,
+    truncate as _truncate,
+)
 from ..sandbox import Risk
 from .base import ToolContext, ToolResult, ToolSpec, wrap_untrusted
-
-# 单文件送给模型的内容上限（字节）。diff 可能很大，这里只给「改了什么 + 有限上下文」，
-# 细节让模型按需用 read_file 精读。
-_PER_FILE_LIMIT = 40_000
-# 整份审阅材料包的总上限（字节），防止改动集过大时把上下文冲爆。
-_TOTAL_LIMIT = 200_000
-# 每个文件最多回看多少行「改动附近」的原文上下文。
-_CONTEXT_LINES = 20
-
-
-def _truncate(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "\n…（内容过长已截断，可用 read_file 精读原文）"
 
 
 def _review_changes(ctx: ToolContext, args: dict) -> ToolResult:
@@ -153,30 +146,6 @@ def _review_changes(ctx: ToolContext, args: dict) -> ToolResult:
             "diff": diff_body,
         },
     )
-
-
-def _changed_paths(diff_body: str) -> list[str]:
-    """从 unified diff 里抽「改动的文件路径」，供补上下文用。
-
-    只认 `diff --git a/<path> b/<path>` 与 `+++ b/<path>` 两类行，解析失败就返回空
-    （不阻塞审阅主流程）。
-    """
-    seen: list[str] = []
-    for line in diff_body.split("\n"):
-        if line.startswith("diff --git "):
-            rest = line[len("diff --git ") :]
-            # 形如 a/src/app.py b/src/app.py
-            b_part = rest.split(" b/", 1)[-1] if " b/" in rest else rest.split(" ", 1)[0]
-            if b_part:
-                seen.append(b_part.lstrip("a/"))
-        elif line.startswith("+++ b/"):
-            seen.append(line[len("+++ b/") :])
-    # 去重保序
-    out: list[str] = []
-    for p in seen:
-        if p and p not in out and p != "/dev/null":
-            out.append(p)
-    return out
 
 
 REVIEW_CHANGES_SPEC = ToolSpec(

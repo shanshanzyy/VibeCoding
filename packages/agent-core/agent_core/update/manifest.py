@@ -109,6 +109,9 @@ class Manifest:
         if core["channel"] and core["channel"] not in ALLOWED_CHANNELS:
             raise UpdateError(f"清单 channel 非法: {core['channel']!r}", kind="shape")
         revoked = document.get("revokedAt")
+        rollout = document.get("rolloutPercent")
+        # 注意：0 是合法灰度（谁都不发），不能用 `or 100` 兜底，否则 0% 会被读成全量。
+        rollout_percent = 100 if rollout is None or rollout == "" else int(rollout)
         return cls(
             version=core["version"],
             channel=core["channel"],
@@ -123,7 +126,7 @@ class Manifest:
             signature=str(document.get("signature") or ""),
             pubkey_kid=str(document.get("pubkeyKid") or document.get("pubkey_kid") or ""),
             url=str(document.get("url") or ""),
-            rollout_percent=int(document.get("rolloutPercent") or 100),
+            rollout_percent=rollout_percent,
             revoked_at=int(revoked) if revoked else None,
         )
 

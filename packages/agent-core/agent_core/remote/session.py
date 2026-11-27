@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from .connection import RemoteConnection
 from .errors import RemoteConfigError
-from .store import load_store
+from .store import RemoteStore, load_store, store_path_for
 from .workspace import RemoteWorkspace, close_transport, open_workspace
 
 # 远端改动台账里允许的动作枚举。与审计 `remote.file(action=...)` 同一套取值。

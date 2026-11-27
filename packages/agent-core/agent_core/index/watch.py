@@ -136,6 +136,32 @@ class IndexWatcher:
         if index is not None:
             release_index(index)
 
+    def restart(self) -> bool:
+        """线程意外退出后**原地**重启：复用已建索引，不重新全量扫描。
+
+        返回是否真的重启了（线程本来活着就返回 False）。`start()` 不能用于
+        这个场景 —— 它看到 `_thread is not None` 就幂等返回，而死线程的
+        `_thread` 恰恰不是 None。
+        """
+        with self._lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive() and not self._stop.is_set():
+                return False
+            if self._index is None:
+                # 索引已被 stop() 解钉：交给 start() 重建（它会重新 pin）。
+                self._thread = None
+                need_rebuild = True
+            else:
+                self._stop.clear()
+                self._thread = threading.Thread(
+                    target=self._run, name="vibe-index-watch", daemon=True
+                )
+                self._thread.start()
+                need_rebuild = False
+        if need_rebuild:
+            self.start()
+        return True
+
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
             try:
@@ -200,10 +226,10 @@ class IndexWatcher:
 
     def _scan(self) -> dict[str, tuple[int, int]]:
         """只 stat，不读内容 —— 轮询的固定开销全在这里，必须便宜。"""
-        from ..tools.search import _iter_files
+        from ..tools.search import iter_files
 
         snapshot: dict[str, tuple[int, int]] = {}
-        for path in _iter_files(self.root, max_files=self.max_files):
+        for path in iter_files(self.root, max_files=self.max_files):
             try:
                 stat = path.stat()
             except OSError:

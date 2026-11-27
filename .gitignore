@@ -3,6 +3,9 @@
 
 # 治理面运行时数据：内含 JWT 签名私钥 jwt.key —— 绝不入库
 .vibe-governance/
+
+# 构建期内置公钥：由 scripts/build_desktop.py 在打包前生成
+packages/agent-core/agent_core/update/_builtin.py
 .tmp-check/
 
 # Python
@@ -36,3 +39,7 @@ out/
 # 系统
 .DS_Store
 Thumbs.db
+
+# 本地生成产物（体量大，不入库）
+outputs/
+_doc_work/

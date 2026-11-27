@@ -854,6 +854,109 @@ def register_releases(router: Router) -> None:
         )
 
 
+# --------------------------------------------------------------------------- 任务下发
+def register_client_tasks(router: Router) -> None:
+    """治理面任务下发：登记 / 查询 / 领取 / 回报 / 取消。
+
+    读写都限定**本人名下的设备**，归属校验收在 `ClientTaskService._require_device`；
+    任务不是团队资源，所以这里没有 `scope_team` —— 这条显式写出来，避免后来者
+    误以为漏了。审计只记 id / deviceId / 状态 / 耗时，**不记 prompt 与 summary**。
+    """
+
+    @router.post(API + "/client/tasks", permissions=(rbac.PERM_TASK_WRITE,))
+    def create_task(request: Request) -> Response:
+        body = _obj(request)
+        created = request.app.client_tasks.create(
+            actor=request.actor,
+            device_id=_str_field(body, "deviceId"),
+            prompt=_str_field(body, "prompt"),
+            ttl_seconds=_int_field(body, "ttlSeconds"),
+        )
+        request.app.audit_recorder(
+            actor=request.actor,
+            device_id=created["deviceId"],
+            event_type="client.task.created",
+            payload={
+                "taskId": created["taskId"],
+                "deviceId": created["deviceId"],
+                "ttlSeconds": created["ttlSeconds"],
+            },
+        )
+        return Response.json(created, status=HTTPStatus.CREATED)
+
+    @router.get(API + "/client/tasks", permissions=(rbac.PERM_TASK_READ,))
+    def list_tasks(request: Request) -> Response:
+        return Response.json(
+            {
+                "tasks": request.app.client_tasks.list(
+                    actor=request.actor,
+                    device_id=request.q("deviceId"),
+                    state=request.q("state"),
+                    limit=request.q_int("limit", 100),
+                )
+            }
+        )
+
+    @router.post(API + "/client/tasks/claim", permissions=(rbac.PERM_TASK_WRITE,))
+    def claim_task(request: Request) -> Response:
+        """客户端轮询领取。没有任务回 204，让轮询端不必解析空对象。"""
+        body = _obj(request)
+        claimed = request.app.client_tasks.claim(
+            actor=request.actor,
+            device_id=_str_field(body, "deviceId"),
+        )
+        if claimed is None:
+            return Response(status=HTTPStatus.NO_CONTENT)
+        request.app.audit_recorder(
+            actor=request.actor,
+            device_id=claimed["deviceId"],
+            event_type="client.task.claimed",
+            payload={
+                "taskId": claimed["taskId"],
+                "deviceId": claimed["deviceId"],
+                "ms": max(0, int(claimed["claimedAt"] or 0) - int(claimed["createdAt"] or 0)),
+            },
+        )
+        return Response.json(claimed)
+
+    @router.post(API + "/client/tasks/{id}/result", permissions=(rbac.PERM_TASK_WRITE,))
+    def report_task(request: Request, id: str) -> Response:
+        body = _obj(request)
+        task = request.app.client_tasks.report(
+            actor=request.actor,
+            task_id=id,
+            state=_str_field(body, "state"),
+            summary=_str_field(body, "summary"),
+            error=_str_field(body, "error"),
+        )
+        request.app.audit_recorder(
+            actor=request.actor,
+            device_id=task["deviceId"],
+            event_type="client.task.finished",
+            payload={
+                "taskId": task["taskId"],
+                "deviceId": task["deviceId"],
+                "state": task["state"],
+                "ms": max(
+                    0,
+                    int(task["finishedAt"] or 0) - int(task["claimedAt"] or task["createdAt"] or 0),
+                ),
+            },
+        )
+        return Response.json(task)
+
+    @router.post(API + "/client/tasks/{id}/cancel", permissions=(rbac.PERM_TASK_WRITE,))
+    def cancel_task(request: Request, id: str) -> Response:
+        task = request.app.client_tasks.cancel(actor=request.actor, task_id=id)
+        request.app.audit_recorder(
+            actor=request.actor,
+            device_id=task["deviceId"],
+            event_type="client.task.cancelled",
+            payload={"taskId": task["taskId"], "deviceId": task["deviceId"]},
+        )
+        return Response.json(task)
+
+
 # --------------------------------------------------------------------------- 装配
 def build_router() -> Router:
     router = Router()
@@ -869,6 +972,7 @@ def build_router() -> Router:
     register_audit(router)
     register_secrets(router)
     register_releases(router)
+    register_client_tasks(router)
     return router
 
 
@@ -876,6 +980,7 @@ __all__ = [
     "API",
     "build_router",
     "register_audit",
+    "register_client_tasks",
     "register_health",
     "register_releases",
     "register_secrets",

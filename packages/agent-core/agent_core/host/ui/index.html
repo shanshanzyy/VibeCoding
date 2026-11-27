@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Vibe Coding Agent</title>
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=20261126a">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>⚡</text></svg>">
 </head>
 <body data-mode="ide">
@@ -29,9 +29,10 @@
   </div>
   <div class="tb-right">
     <span class="chip chip-clickable" id="chip-model" role="button" tabindex="0" title="点击配置模型">—</span>
-    <!-- 治理面入口（M3+）：始终可见 —— 未配 VIBE_SERVER_URL 时 chip-gov 是隐藏的，
-         但登录弹窗必须有一个总在的入口，否则同事机器上第一次没法填地址登录。 -->
-    <button class="tbtn" id="btn-gov" title="治理面：登录 / 邀请码注册 / 退出（多人共用入口）">治理面</button>
+    <!-- 治理面入口（M3+）：默认隐藏，只有配置了治理面（VIBE_SERVER_URL 或
+         桌面壳 config.json 的 serverUrl）时才出现 —— 纯本地用法不该看到登录/账号
+         这类噪音。要接入治理面，由运维填地址（或手改 config.json）后入口自动出现。 -->
+    <button class="tbtn" id="btn-gov" hidden title="治理面：登录 / 邀请码注册 / 退出（多人共用入口）">治理面</button>
     <span class="chip chip-gov" id="chip-gov" hidden title="治理面状态">治理面</span>
     <!-- 客户端更新（M9）：默认隐藏 —— 没有待办动作时（idle / 刚更新完）不占标题栏，
          常驻一个「已是最新」只会盖掉真正要看的信号。chip 只是提示 + 入口：
@@ -42,7 +43,6 @@
     <!-- 命令面板入口（P2-13）：让鼠标用户也能发现 Ctrl/Cmd+Shift+P -->
     <button class="tbtn" id="btn-palette" title="命令面板（Ctrl/Cmd+Shift+P）">⌘K</button>
     <button class="tbtn" id="btn-interrupt" disabled title="中断当前任务（在当前步骤结束后生效）">■ 中断</button>
-    <button class="tbtn" id="btn-rollback" title="把工作区回滚到某轮改动开始前（回滚本身可撤销）">⟲ 回滚</button>
     <button class="tbtn" id="btn-reset" title="清空对话历史（审计日志不受影响）">＋ 新会话</button>
   </div>
 </header>
@@ -55,32 +55,60 @@
       <svg viewBox="0 0 16 16"><path d="M2 2h5l1.2 2H14v10H2V2zm1 2v8h10V5H7.6L6.4 3H3z" fill="currentColor"/></svg>
       <em id="act-badge-files" hidden></em>
     </button>
-    <button class="act" data-panel="changes" title="改动（Ctrl+2）">
+    <!-- 改动 / 工具箱 / 审计 / 历史 / Git / 测试 / 记忆 / MCP / 代码智能 / 诊断 /
+         智能体档案 / 协作执行 已迁入「设置」界面。按钮节点保留但恒隐藏：
+         徽标刷新与门控回落仍按 data-panel 查找它们，删掉会让既有逻辑踩空。 -->
+    <button class="act" data-panel="changes" hidden title="改动（Ctrl+2）">
       <svg viewBox="0 0 16 16"><path d="M3 2h7l3 3v9H3V2zm2 4h6v1H5V6zm0 3h6v1H5V9zm0 3h4v1H5v-1z" fill="currentColor"/></svg>
       <em class="act-badge" id="act-badge-changes" hidden>0</em>
     </button>
-    <button class="act" data-panel="tools" title="工具箱（Ctrl+3）">
+    <button class="act" data-panel="tools" hidden title="工具箱（Ctrl+3）">
       <svg viewBox="0 0 16 16"><path d="M9.5 2 14 6.5 8.5 12l-2 2L2 9.5l2-2L9.5 2zM4.7 8.2 3.4 9.5l3.1 3.1 1.3-1.3-3.1-3.1zM7 6l3 3 2.6-2.6-3-3L7 6z" fill="currentColor"/></svg>
     </button>
-    <button class="act" data-panel="audit" title="审计（Ctrl+4）">
+    <button class="act" data-panel="audit" hidden title="审计（Ctrl+4）">
       <svg viewBox="0 0 16 16"><path d="M8 1l6 2.5v4c0 3.5-2.5 6.5-6 7.5-3.5-1-6-4-6-7.5v-4L8 1zm0 1.6L3 4.7v2.8c0 2.8 2 5.3 5 6.2 3-.9 5-3.4 5-6.2V4.7L8 2.6zM7 8.6l3.5-3.5.9.9L7 10.4 4.9 8.3l.9-.9L7 8.6z" fill="currentColor"/></svg>
     </button>
-    <button class="act" data-panel="history" title="历史会话（Ctrl+5）">
+    <button class="act" data-panel="history" hidden title="历史会话（Ctrl+5）">
       <svg viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 1-5.7 7.8l1.4-.4A4.5 4.5 0 1 0 8 3.5c-1.4 0-2.7.7-3.6 1.7L6 7H2V3l1.7 1.7A6 6 0 0 1 8 2zm-.7 3h1.2v3.2l2.3 2.3-.9.9L7.3 8.8V5z" fill="currentColor"/></svg>
     </button>
-    <button class="act" data-panel="git" title="Git（Ctrl+6）">
+    <button class="act" data-panel="git" hidden title="Git（Ctrl+6）">
       <svg viewBox="0 0 16 16"><path d="M7 1.5 9.5 4 8.2 5.3 6.9 4 4.4 6.5 2 4.1 3.3 2.8 4.4 3.9 6.9 1.4 7 1.5zM4.4 9.5 6.9 12l1.3-1.3 1.3 1.3L7.3 14.5 4.4 11.6l-1.1 1.1L2 11.4 4.4 9zM9.5 6.5 12 4l1.1 1.1-1.1 1.1 2.4 2.4-1.3 1.3L10.7 7.5 9.5 6.5zM8 5.6a2.4 2.4 0 1 1 0 4.8 2.4 2.4 0 0 1 0-4.8z" fill="currentColor"/></svg>
     </button>
-    <button class="act" data-panel="tests" title="测试（Ctrl+7）">
+    <button class="act" data-panel="tests" hidden title="测试（Ctrl+7）">
       <svg viewBox="0 0 16 16"><path d="M6.5 1.5h3v1h-.75v2.9l3.44 6.02A1.25 1.25 0 0 1 11.1 13.5H4.9a1.25 1.25 0 0 1-1.09-1.88L7.25 5.4V2.5H6.5v-1zM6 11.5h4l-.4-.7H6.4L6 11.5z" fill="currentColor"/></svg>
       <em class="act-badge" id="act-badge-tests" hidden>0</em>
     </button>
-    <button class="act" data-panel="memory" title="记忆（Ctrl+8）">
+    <button class="act" data-panel="memory" hidden title="记忆（Ctrl+8）">
       <svg viewBox="0 0 16 16"><path d="M8 1a7 7 0 0 1 7 7 7 7 0 0 1-7 7 7 7 0 0 1-2.1-.32l-3.4 1.13 1.1-3.2A7 7 0 0 1 1 8a7 7 0 0 1 7-7zm0 1.5A5.5 5.5 0 0 0 2.5 8c0 1 .27 1.94.74 2.75l.28.48-.7 2.05 2.12-.7.5.28A5.5 5.5 0 1 0 8 2.5zM6 6.5h4v1H6v-1zm0 2.5h3v1H6v-1z" fill="currentColor"/></svg>
       <em class="act-badge" id="act-badge-memory" hidden>0</em>
     </button>
-    <button class="act" data-panel="mcp" title="MCP 服务器（Ctrl+9）">
+    <button class="act" data-panel="mcp" hidden title="MCP 服务器（Ctrl+9）">
       <svg viewBox="0 0 16 16"><path d="M5 1.5h1.5V4H5V1.5zm4.5 0H11V4H9.5V1.5zM4 4h8v3.5a4 4 0 0 1-3.25 3.92V13h1.75v1.5h-5V13H7.25v-1.58A4 4 0 0 1 4 7.5V4zm1.5 1.5v2A2.5 2.5 0 0 0 8 10a2.5 2.5 0 0 0 2.5-2.5v-2h-5z" fill="currentColor"/></svg>
+    </button>
+    <!-- 代码智能（M19 / ADR-048）：引用 / 大纲 / 调用关系 / 影响分析 / 快捷修复。
+         查询面只读；代码操作只应用语言服务器给的文本编辑，command 一律不执行。 -->
+    <button class="act" data-panel="language" hidden title="代码智能（Ctrl+0）">
+      <svg viewBox="0 0 16 16"><path d="M5.6 3 2 8l3.6 5 1.3-.9L4.1 8l2.8-4.1L5.6 3zm4.8 0-1.3.9L11.9 8l-2.8 4.1 1.3.9L14 8l-3.6-5zM8.9 1.8l1.5.4-2.6 11.2-1.5-.4L8.9 1.8z" fill="currentColor"/></svg>
+    </button>
+    <!-- 诊断与自愈（M20 / ADR-049）：只读概览 / 启动自检 / 脱敏诊断包 / 一键修复。
+         诊断包只在本机生成、由浏览器下载；服务端不写盘、不外发。 -->
+    <button class="act" data-panel="diagnostics" title="诊断（VIBE_DIAGNOSTICS=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M1.5 8h2.2l1.4-4 2.2 8 1.6-5 1.1 2.5h4.5v1.5H9.2L8 9.5 6.4 14.5 4.2 6.5 3.7 9.5H1.5V8z" fill="currentColor"/></svg>
+    </button>
+    <!-- 调试器（M17 / ADR-044）：VIBE_DEBUG=0（默认）时整键隐藏（applySession 里切）。
+         调试是用户本人动作，不进审批漏斗；不向 Agent 注册任何调试工具。 -->
+    <button class="act" data-panel="debug" title="调试（VIBE_DEBUG=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M8 3.5a3.5 3.5 0 0 1 3.5 3.5v1.5H13v1.5h-1.5v.5A3.5 3.5 0 0 1 8 14a3.5 3.5 0 0 1-3.5-3.5V10H3V8.5h1.5V7A3.5 3.5 0 0 1 8 3.5zm0 1.5A2 2 0 0 0 6 7v3.5a2 2 0 0 0 4 0V7a2 2 0 0 0-2-2zM6.4 1.2l1 1.6-1.3.8-1-1.6 1.3-.8zm3.2 0 1.3.8-1 1.6-1.3-.8 1-1.6z" fill="currentColor"/></svg>
+    </button>
+    <!-- 扩展目录（M17 / ADR-045）：VIBE_EXTENSIONS=0（默认）时整键隐藏。
+         扩展 == 声明式 MCP server 条目；目录纯本机，不联网、不执行插件代码。 -->
+    <button class="act" data-panel="extensions" title="扩展目录（VIBE_EXTENSIONS=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M6 1.5h1.5V3a1.5 1.5 0 1 0 1 0V1.5H14v4h-1.5a1.5 1.5 0 1 0 0 1H14V14H8.5v-1.5a1.5 1.5 0 1 0-1 0V14H2V6.5h1.5a1.5 1.5 0 1 0 0-1H2v-4h4z" fill="currentColor"/></svg>
+    </button>
+    <!-- 本地分发（M35-C）：VIBE_DISTRIBUTION=0（默认）时整键隐藏。
+         `.vibepkg` 导出/导入，完全离线；敏感字段不导出，外部工具调用仍恒 REVIEW。 -->
+    <button class="act" data-panel="distribution" title="本地分发（VIBE_DISTRIBUTION=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M8 1.5l5 3v7l-5 3-5-3v-7l5-3zm0 1.7L4.2 5.3 8 7.4l3.8-2.1L8 3.2zM4 6.6v3.7l3 1.8V8.4L4 6.6zm8 0L9 8.4v3.7l3-1.8V6.6z" fill="currentColor"/></svg>
     </button>
     <!-- 后台任务（M9-D）：VIBE_ASYNC_AGENT=0 时整键隐藏（applySession 里切） -->
     <button class="act" data-panel="tasks" title="后台任务（VIBE_ASYNC_AGENT=1）">
@@ -97,15 +125,41 @@
       <svg viewBox="0 0 16 16"><path d="M2 2.5h12v7H2v-7zm1 1v5h10v-5H3zM7 9.5h2v1H7v-1zM4 11h8v1H4v-1z" fill="currentColor"/></svg>
       <em class="act-badge" id="act-badge-remote" hidden>0</em>
     </button>
-    <!-- 多智能体（M14-D）：VIBE_MULTI_AGENT=0 时两键都隐藏（applySession 里切） -->
-    <button class="act" data-panel="agents" title="智能体档案（VIBE_MULTI_AGENT=1）">
+    <!-- 多智能体（M14-D）：VIBE_MULTI_AGENT=0 时隐藏（applySession 里切） -->
+    <button class="act" data-panel="agents" hidden title="智能体档案（VIBE_MULTI_AGENT=1）">
       <svg viewBox="0 0 16 16"><path d="M8 1.4a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm0 1.4a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2zM2.5 13.6c0-2.3 2.5-3.6 5.5-3.6s5.5 1.3 5.5 3.6v.9h-11v-.9zm1.4.1c.2-1.5 2-2.3 4.1-2.3s3.9.8 4.1 2.3H3.9z" fill="currentColor"/></svg>
     </button>
-    <button class="act" data-panel="discussions" title="多智能体讨论（VIBE_MULTI_AGENT=1）">
-      <svg viewBox="0 0 16 16"><path d="M2 2.5h8a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H6.5L4 10.5v-2H2a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1zm9 2h1a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-1v2l-2.5-2H7v-1h4.5a.5.5 0 0 0 .5-.5V5a.5.5 0 0 0-.5-.5H11V4.5a0 0 0 0 0 0 0z" fill="currentColor"/></svg>
-      <em class="act-badge" id="act-badge-discussions" hidden>0</em>
-    </button>
     <button class="act" data-panel="collaborations" title="协作执行" hidden>协作</button>
+    <!-- 办公套件（军工离线办公 AI 套件 P0 骨架）：四大技能入口，默认隐藏，
+         分别由 VIBE_PPT / VIBE_MEETING / VIBE_DOCFORMAT / VIBE_CONVERT 在
+         applySession 里切显隐 —— 与其它特性门控同一纪律，关着时连按钮都不渲染。 -->
+    <span class="act-sep" data-office-sep hidden aria-hidden="true"></span>
+    <button class="act" data-panel="ppt" title="PPT 生成（VIBE_PPT=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M1.5 2h13a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-5.5l.8 1.8h2.2v1.4H4v-1.4h2.2l.8-1.8H1.5a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM2 3v8h12V3H2zm3 1.8h2.4c1.2 0 2 .7 2 1.7s-.8 1.7-2 1.7H5.4V9.5H6.8c.6 0 1-.3 1-.9s-.4-.9-1-.9H5V7.3h1.8c.6 0 1-.3 1-.8s-.4-.8-1-.8H5V4.8zm5.4 0v4.7h-1.3V4.8h1.3z" fill="currentColor"/></svg>
+    </button>
+    <button class="act" data-panel="meeting" title="智能会议纪要（VIBE_MEETING=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M8 1.2a2.2 2.2 0 0 1 2.2 2.2v4a2.2 2.2 0 0 1-4.4 0v-4A2.2 2.2 0 0 1 8 1.2zm0 1.4a.8.8 0 0 0-.8.8v4a.8.8 0 0 0 1.6 0v-4a.8.8 0 0 0-.8-.8zM4 6.4a4 4 0 0 0 8 0h1.4a5.4 5.4 0 0 1-4.7 5.35V14h2.1v1.4H5.2V14h2.1v-2.25A5.4 5.4 0 0 1 2.6 6.4H4z" fill="currentColor"/></svg>
+    </button>
+    <button class="act" data-panel="docformat" title="公文排版（VIBE_DOCFORMAT=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M3 1.5h10v13H3v-13zm1.4 2v1.4h7.2v-1.4H4.4zm0 3.1v1.4h5v-1.4h-5zm0 3.1v1.4h7.2v-1.4H4.4zM1 3h1v10H1V3zm14 0h1v10h-1V3z" fill="currentColor"/></svg>
+    </button>
+    <button class="act" data-panel="convert" title="文档转换（VIBE_CONVERT=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M2 2.5h6v1.4H3.4v8.2H8v1.4H2v-11zM9.5 5l3.2 3.2V6.6h2.3v1.4h-2.3v1.6L9.5 5zM12 8.8l.7.7-3.2 3.2v-1.6H7.2v-1.4h2.3V8.8L12 8.8z" fill="currentColor"/></svg>
+    </button>
+    <!-- P2 差异化钩子三入口：军标排版 / 涉密审查 / AI 出题，门控同上 -->
+    <button class="act" data-panel="gjb" title="军标排版（VIBE_GJB=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M8 1.2 14 3.5v4.2c0 3.4-2.4 6.2-6 7.1-3.6-.9-6-3.7-6-7.1V3.5L8 1.2zm0 1.5L3.4 4.6v3.1c0 2.7 1.8 4.9 4.6 5.7 2.8-.8 4.6-3 4.6-5.7V4.6L8 2.7zm.7 1.9v1.6h1.7v1.3H8.7v1.6h1.7v1.3H8.7v1.7H7.4v-1.7H5.7v-1.3h1.7V7.5H5.7V6.2h1.7V4.6h1.3z" fill="currentColor"/></svg>
+    </button>
+    <button class="act" data-panel="secret" title="涉密审查（VIBE_SECRET=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M8 1.2a3.4 3.4 0 0 1 3.4 3.4c0 1.2-.6 2.2-1.5 2.8l.4 1.2H4.3l.4-1.2A3.3 3.3 0 0 1 4.6 4.6 3.4 3.4 0 0 1 8 1.2zM6.6 8.9h2.8v1.3H6.6V8.9zm-.4 1.8h3.6l.6 4.1H5.6l.6-4.1z" fill="currentColor"/></svg>
+    </button>
+    <button class="act" data-panel="quiz" title="AI 出题（VIBE_QUIZ=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M3 1.5h10v13H3v-13zm1.4 2v1.4h7.2v-1.4H4.4zm0 3.1v1.4h5v-1.4h-5zm0 3.1v1.4h7.2v-1.4H4.4zM11 5.5l1.2 1.2L9.4 9.5 7.8 7.9 9 6.7l.4.4 1.2-1.2-.6-.4z" fill="currentColor"/></svg>
+    </button>
+    <!-- P3 扩量：文档纠错（LLM 分段审校 → 报告 + 修订稿） -->
+    <button class="act" data-panel="proof" title="文档纠错（VIBE_PROOF=1）" hidden>
+      <svg viewBox="0 0 16 16"><path d="M3.2 1.5h6.1l3.5 3.5v9.5H3.2v-13zm5.4 1.4v2.8h2.8L8.6 2.9zM4.7 6.6v1.2h6.6V6.6H4.7zm0 2.4v1.2h6.6V9H4.7zm0 2.4v1.2h4.2v-1.2H4.7z" fill="currentColor"/></svg>
+    </button>
     <span class="act-spring"></span>
     <button class="act" data-panel="welcome" title="开始（欢迎页）">
       <svg viewBox="0 0 16 16"><path d="M8 1.5 15 8l-7 6.5L1 8l7-6.5zM8 3.6 3.1 8 8 12.4 12.9 8 8 3.6zM8 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4z" fill="currentColor"/></svg>
@@ -115,7 +169,18 @@
   <!-- ═══════════════════ 侧边面板 ═══════════════════ -->
   <aside class="sidebar" id="sidebar">
     <div class="sb-head"><span id="sb-title">资源管理器</span>
-      <button class="icon-btn" id="btn-tree-refresh" title="刷新">⟳</button>
+      <span class="sb-head-actions" id="tree-actions">
+        <button class="icon-btn" id="btn-tree-new-file" title="新建文件">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3.5 1.8h5.2l3.8 3.8v8.6H3.5z"/><path d="M8.7 1.8v3.8h3.8"/><path d="M8 8.4v4M6 10.4h4"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-tree-new-folder" title="新建文件夹">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M1.8 3.4h4.4l1.5 1.9h6.5v7.5H1.8z"/><path d="M8 7.6v3.4M6.3 9.3h3.4"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-tree-delete" title="删除选中的文件或文件夹">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2.8 4.2h10.4"/><path d="M5.8 4.2V2.6h4.4v1.6"/><path d="M4.2 4.2l.7 9.2h6.2l.7-9.2"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-tree-refresh" title="刷新">⟳</button>
+      </span>
     </div>
 
     <section class="sb-body" data-body="collaborations" hidden>
@@ -123,12 +188,50 @@
            发送前选单 / 多智能体，分工计划回到对话流里审阅。 -->
       <div class="sb-caption">协作记录 <button class="btn btn-small" id="collab-refresh">刷新</button></div>
       <p class="empty">发起任务请在底部输入框选择「多智能体」，计划会出现在对话流里。</p>
+      <!-- 筛选 + 搜索只作用于左侧索引；详情仍在中间区打开 -->
+      <div class="collab-tools">
+        <input class="ws-input" id="collab-search" type="search" spellcheck="false"
+               autocomplete="off" placeholder="搜索目标…">
+        <div class="collab-filters" id="collab-filters" role="tablist" aria-label="按状态筛选">
+          <button type="button" class="chip-btn is-active" data-filter="all">全部</button>
+          <button type="button" class="chip-btn" data-filter="running">进行中</button>
+          <button type="button" class="chip-btn" data-filter="succeeded">已通过</button>
+          <button type="button" class="chip-btn" data-filter="failed">失败</button>
+          <button type="button" class="chip-btn" data-filter="delivered">已交付</button>
+          <button type="button" class="chip-btn" data-filter="archived" title="已归档的记录不占正常列表，可在这里找回">已归档</button>
+          <button type="button" class="chip-btn" id="btn-collab-select" title="进入多选，批量归档 / 取消归档">选择</button>
+        </div>
+      </div>
+      <div class="collab-bulk" id="collab-bulk" hidden>
+        <span class="collab-bulk-count" id="collab-bulk-count">已选 0 条</span>
+        <button type="button" class="btn btn-small" id="btn-collab-bulk-archive">归档</button>
+        <button type="button" class="btn btn-small" id="btn-collab-bulk-clear">取消选择</button>
+      </div>
       <div id="collab-list"></div>
-      <div id="collab-detail"></div>
+      <button type="button" class="btn btn-small collab-more" id="btn-collab-more" hidden>加载更多</button>
+      <p class="empty" id="collab-list-hint" hidden>点一条记录，详情会在中间区打开。</p>
     </section>
 
     <section class="sb-body" data-body="explorer">
       <div class="sb-caption">工作区</div>
+      <!-- 全局搜索（M23）：检索与替换都在资源管理器内完成，不新增活动栏入口。
+           命中时隐藏文件树，清空搜索后恢复 —— 一块地方只做一件事。 -->
+      <div class="search-box">
+        <div class="search-row">
+          <input id="search-input" class="search-input" type="search" placeholder="搜索工作区…（Ctrl+Shift+F）" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-small" id="btn-search-run" title="搜索（回车）">搜索</button>
+        </div>
+        <div class="search-opts">
+          <button type="button" class="search-opt" id="btn-search-case" title="区分大小写" aria-pressed="false">Aa</button>
+          <button type="button" class="search-opt" id="btn-search-regex" title="正则表达式" aria-pressed="false">.*</button>
+          <input id="search-glob" class="search-glob" type="text" placeholder="glob，如 *.py" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="search-results" id="search-results" hidden></div>
+      <div class="search-replace" id="search-replace" hidden>
+        <input id="replace-input" class="search-input" type="text" placeholder="替换为…（按字面量写入）" autocomplete="off" spellcheck="false">
+        <button type="button" class="btn btn-small" id="btn-replace-preview">预览替换</button>
+      </div>
       <div class="tree" id="tree"><div class="empty">加载中…</div></div>
     </section>
 
@@ -139,7 +242,21 @@
         <button class="mode-btn is-active" data-cmode="session" title="只看本次会话里 Agent 改过的文件（对应 /api/diffs）">本会话</button>
         <button class="mode-btn" data-cmode="git" title="相对 git 的改动，含你在编辑器/终端里的改动与未跟踪文件">相对 Git</button>
       </div>
-      <div class="sb-caption"><span id="changes-caption">本次会话的改动</span> <span class="badge" id="badge-changes">0</span></div>
+      <div class="sb-caption"><span id="changes-caption">本次会话的改动</span> <span class="badge" id="badge-changes">0</span>
+        <button class="btn btn-small" id="btn-changes-checkpoints" title="查看所有检查点并整体回滚（回滚本身可撤销）">检查点</button></div>
+      <!-- 本地代码审查（M35-E / R3）：VIBE_REVIEW=0（默认）时整块隐藏。
+           只审「当前视图」的改动：本会话 ⟺ /api/diffs，相对 Git ⟺ /api/git/diff。
+           规则检查不联网；模型审查调一次大模型，结论仍受规则下限约束（模型不能单独放行）。 -->
+      <div class="review-bar" id="review-bar" hidden>
+        <div class="review-actions">
+          <button type="button" class="btn btn-small" id="btn-review-rules"
+                  title="本地确定性规则：冲突标记 / 密钥 / 语法错误 / 超大改动；不联网，立刻出结果">规则检查</button>
+          <button type="button" class="btn btn-small" id="btn-review-model"
+                  title="把改动交给模型判断，再叠加规则结论；模型最高只能给「需要修改」">模型审查</button>
+          <span class="review-note" id="review-note"></span>
+        </div>
+        <div id="review-result" hidden></div>
+      </div>
       <div id="changes-list"><div class="empty">加载中…</div></div>
     </section>
 
@@ -153,6 +270,11 @@
         <button class="btn btn-small" id="btn-git-pull" title="快进拉取（git pull --ff-only；非快进直接报错，绝不自动合并）">拉取</button>
         <button class="btn btn-small" id="btn-git-push" title="推送当前分支到已设上游（不带 --force）">推送</button>
         <button class="btn btn-small" id="btn-git-refresh" title="刷新仓库状态">刷新</button>
+      </div>
+      <!-- 冲突区（M21）：只在有冲突时显示；点「解决冲突」打开逐块取舍标签 -->
+      <div class="git-section" id="git-conflicts" hidden>
+        <div class="sb-caption">冲突 <span class="badge" id="badge-git-conflicts">0</span></div>
+        <div id="git-conflict-list"></div>
       </div>
       <div class="sb-caption">暂存区 <span class="badge" id="badge-git-staged">0</span>
         <button class="icon-btn" id="btn-git-unstage-all" title="全部取消暂存" hidden>全部取消</button>
@@ -171,6 +293,17 @@
         <textarea class="git-msg-text" id="git-msg-text" rows="3" placeholder="描述这次改动…（可点「AI 生成」起草后自行编辑）"></textarea>
         <div class="git-commitrow">
           <button class="btn btn-small" id="btn-git-commit" title="提交已暂存的改动（尊重你的 git 钩子）">提交</button>
+        </div>
+      </div>
+      <!-- 提交历史（M21）：只读；点击某条打开提交详情标签 -->
+      <div class="git-section" id="git-history">
+        <div class="sb-caption">提交历史
+          <button class="icon-btn" id="btn-git-graph" title="以文本图查看分支拓扑（只读）">拓扑图</button>
+          <button class="icon-btn" id="btn-git-history-refresh" title="重新读取当前分支的提交历史">刷新</button>
+        </div>
+        <div id="git-history-list"><div class="empty">加载中…</div></div>
+        <div class="git-history-more">
+          <button class="btn btn-small" id="btn-git-history-more" hidden>加载更多</button>
         </div>
       </div>
     </section>
@@ -202,18 +335,51 @@
       <div class="tests-tree" id="tests-tree"><div class="empty">加载中…</div></div>
     </section>
 
-    <!-- 跨会话记忆（P2-15）：用户级记忆库。写入是「用户本人动作」（ADR-011）；
-         模型侧只能提议（remember 工具恒人审）。记忆会作为不可信内容被检索注入。 -->
+    <!-- 跨会话记忆（P2-15，Qoder 式面板）：行为区两开关 + 全局卡 + 按工作区分组的项目卡。
+         写入是「用户本人动作」（ADR-011）；模型侧只能提议（remember 工具恒人审，
+         且归入当前工作区的项目卡）。记忆会作为不可信内容被检索注入。 -->
     <section class="sb-body" data-body="memory" hidden>
-      <div class="sb-caption">跨会话记忆 <span class="badge" id="badge-memory">0</span></div>
+      <div class="sb-caption">记忆 <span class="badge" id="badge-memory">0</span></div>
+      <!-- 行为区（Qoder 式）：全局 / 项目两个独立开关卡。
+           环境变量 VIBE_MEMORY_GLOBAL / VIBE_MEMORY_PROJECT 优先，界面只读展示。 -->
+      <div class="mem-behavior">
+        <label class="mem-switch-card" for="mem-global-enabled" title="关闭后全局记忆不再注入任务提示词">
+          <span class="mem-switch-info">
+            <span class="mem-switch-title">全局记忆</span>
+            <span class="mem-switch-desc">跨项目生效的用户偏好</span>
+          </span>
+          <input type="checkbox" id="mem-global-enabled" class="mem-switch">
+        </label>
+        <label class="mem-switch-card" for="mem-project-enabled" title="关闭后项目记忆不再注入，模型也无法提议写入">
+          <span class="mem-switch-info">
+            <span class="mem-switch-title">项目记忆</span>
+            <span class="mem-switch-desc">按工作区隔离（含模型提议）</span>
+          </span>
+          <input type="checkbox" id="mem-project-enabled" class="mem-switch">
+        </label>
+      </div>
+      <!-- 自动写入开关（M35-E4）：关闭后 remember 工具不再注册，模型无法自行落库。 -->
+      <div class="mem-settings">
+        <label class="mem-auto" for="mem-auto-write" title="关闭后模型不再自动写入记忆（remember 工具消失），仅保留手动添加">
+          <input type="checkbox" id="mem-auto-write"> 允许模型提议写入（自动写入）
+        </label>
+        <span class="mem-note" id="mem-auto-note"></span>
+      </div>
+      <div class="mem-group-title">全局记忆</div>
+      <div id="mem-global-card"><div class="empty">加载中…</div></div>
+      <div class="mem-group-title">项目记忆</div>
+      <div id="mem-project-cards"><div class="empty">加载中…</div></div>
       <div class="mem-add">
         <textarea id="mem-input" class="mem-input" rows="2" placeholder="记一条偏好或约束（如「本仓库用 pytest -q 跑测试」）"></textarea>
         <div class="mem-add-row">
           <input id="mem-tags" class="mem-input mem-tags" type="text" placeholder="标签（可选，逗号分隔）" />
+          <select id="mem-scope" class="mem-input mem-scope" title="这条记忆属于哪里">
+            <option value="user">全局</option>
+            <option value="project">当前项目</option>
+          </select>
           <button class="btn btn-small" id="btn-mem-add" title="把这条内容存进本地记忆库（仅本机）">记住</button>
         </div>
       </div>
-      <div id="mem-list"><div class="empty">加载中…</div></div>
     </section>
 
     <!-- 外部 MCP server 管理面（L）：只写 <工作区>/.vibe/mcp.json，
@@ -235,6 +401,261 @@
       <div id="mcp-list"><div class="empty">加载中…</div></div>
     </section>
 
+    <!-- Skill 工作流管理（M36-A）：技能落点 <工作区>/.vibe/skills/**/SKILL.md，
+         由对话「固化为 Skill」写入。启用开关独立于列表——未启用也能查看 / 删除已固化技能。 -->
+    <section class="sb-body" data-body="skills" hidden>
+      <div class="mcp-toggle">
+        <label class="ws-label" for="skills-enabled">
+          <input type="checkbox" id="skills-enabled"> 启用 Skill
+        </label>
+        <div class="mcp-note">
+          默认关闭。开启后 Agent 加载技能目录，可用 <code>/</code> 斜杠调用或让模型 <code>run_skill</code>。
+          固化只写入文件，是否启用由这个开关决定。
+        </div>
+      </div>
+      <div class="mcp-actions-top">
+        <button class="btn btn-small" id="btn-skills-refresh">刷新</button>
+      </div>
+      <div id="skills-list"><div class="empty">加载中…</div></div>
+    </section>
+
+    <!-- 代码智能（M19 / ADR-048）：大纲 / 引用 / 调用关系 / 影响分析 / 快捷修复。
+         查询全部只读；「代码操作」先预览 diff 再按 token 应用，且只接受 edit。 -->
+    <section class="sb-body" data-body="language" hidden>
+      <div class="lang-head">
+        <span class="badge" id="lang-state">未加载</span>
+        <span class="lang-path" id="lang-path"></span>
+      </div>
+      <div class="lang-note" id="lang-note"></div>
+      <div class="lang-actions">
+        <button class="btn btn-small" id="btn-lang-refs" title="列出跨文件引用（Shift+F12）">查找引用</button>
+        <button class="btn btn-small" id="btn-lang-impl" title="跳转到实现（Ctrl+F12）">跳实现</button>
+        <button class="btn btn-small" id="btn-lang-typedef" title="跳转到类型定义（Alt+F12）">跳类型</button>
+        <button class="btn btn-small" id="btn-lang-calls" title="查看调用关系（Ctrl+Shift+U）">调用关系</button>
+        <button class="btn btn-small" id="btn-lang-impact" title="按文件汇总引用与调用者">影响分析</button>
+        <button class="btn btn-small" id="btn-lang-actions" title="当前位置的代码操作（Ctrl+.）">快捷修复</button>
+      </div>
+      <div class="lang-sec">
+        <div class="lang-sec-title">大纲 <span class="badge" id="lang-symbols-badge">0</span></div>
+        <div id="lang-symbols" class="lang-list"><div class="empty">打开受支持的代码文件后自动加载。</div></div>
+      </div>
+      <div class="lang-sec">
+        <div class="lang-sec-title">引用 <span class="badge" id="lang-refs-badge">0</span></div>
+        <div id="lang-refs" class="lang-list"><div class="empty">按 Shift+F12 或点「查找引用」。</div></div>
+      </div>
+      <div class="lang-sec">
+        <div class="lang-sec-title">
+          调用关系
+          <button class="lang-mini" id="btn-lang-calls-in" title="谁调用它">被调用</button>
+          <button class="lang-mini" id="btn-lang-calls-out" title="它调用谁">调用</button>
+          <span class="badge" id="lang-calls-badge">0</span>
+        </div>
+        <div id="lang-calls" class="lang-list"><div class="empty">把光标放到函数上，再查调用关系。</div></div>
+      </div>
+      <div class="lang-sec">
+        <div class="lang-sec-title">影响分析</div>
+        <div id="lang-impact" class="lang-list"><div class="empty">基于引用与调用者按文件聚合。</div></div>
+      </div>
+      <div class="lang-sec">
+        <div class="lang-sec-title">快捷修复 <span class="badge" id="lang-actions-badge">0</span></div>
+        <div id="lang-actions" class="lang-list"><div class="empty">按 Ctrl+. 或点「快捷修复」。</div></div>
+      </div>
+    </section>
+
+    <!-- 诊断与自愈（M20 / ADR-049）：只读概览 / 启动自检 / 脱敏诊断包 / 一键修复。
+         诊断包只在本机生成、由浏览器 Blob 下载；服务端不写盘、不外发。
+         自愈只调既有安全动作（清 LSP 标记 / 重载 MCP / 重启索引监听），
+         不重启进程、不执行外部命令。 -->
+    <section class="sb-body" data-body="diagnostics" hidden>
+      <div class="diag-head">
+        <span class="badge" id="diag-state">未加载</span>
+        <button class="btn btn-small" id="btn-diag-refresh">刷新</button>
+      </div>
+      <div id="diag-summary" class="diag-summary"><div class="empty">加载中…</div></div>
+      <div class="diag-actions">
+        <button class="btn btn-small" id="btn-diag-selfcheck">启动自检</button>
+        <button class="btn btn-small" id="btn-diag-export">导出诊断包</button>
+        <button class="btn btn-small" id="btn-diag-repair">一键修复</button>
+      </div>
+      <div class="diag-note">
+        诊断包只在本机生成，由浏览器下载；已抹掉密钥、令牌与会话正文。
+      </div>
+      <div class="diag-sec">
+        <div class="diag-sec-title">自检结果 <span class="badge" id="diag-check-badge">—</span></div>
+        <div id="diag-checks" class="diag-list">
+          <div class="empty">点「启动自检」检查模型服务、审计链、状态目录等。</div>
+        </div>
+      </div>
+      <div class="diag-sec">
+        <div class="diag-sec-title">修复结果</div>
+        <div id="diag-repairs" class="diag-list">
+          <div class="empty">还没有执行修复。</div>
+        </div>
+      </div>
+      <div class="diag-sec">
+        <div class="diag-sec-title">
+          关键链路耗时 <span class="badge" id="diag-timing-badge">0</span>
+        </div>
+        <div id="diag-timing" class="diag-list"><div class="empty">暂无采样。</div></div>
+      </div>
+      <div class="diag-sec">
+        <div class="diag-sec-title">宿主日志（脱敏）</div>
+        <pre id="diag-logs" class="diag-logs">—</pre>
+      </div>
+    </section>
+
+    <!-- 调试器（M17 / ADR-044）：断点 / 调用栈 / 变量 / 调试控制台。
+         这是用户本人动作（ADR-011），不进审批漏斗；变量值与源码只留本机，
+         事件与审计只带元数据（ADR-006）。VIBE_DEBUG=0 时整页签隐藏。 -->
+    <section class="sb-body" data-body="debug" hidden>
+      <div class="sb-caption">调试 <span class="badge" id="dbg-state">空闲</span></div>
+      <div class="dbg-note" id="dbg-note"></div>
+      <div class="dbg-start">
+        <input id="dbg-program" class="mem-input" type="text"
+               placeholder="要调试的文件（相对工作区），如 app.py">
+        <input id="dbg-args" class="mem-input" type="text"
+               placeholder="启动参数（空格分隔，可选）">
+        <div class="mem-add-row">
+          <select id="dbg-language" class="mem-input dbg-lang">
+            <option value="">按后缀自动</option>
+            <option value="python">Python</option>
+            <option value="cpp">C / C++</option>
+            <option value="rust">Rust</option>
+            <option value="go">Go</option>
+          </select>
+          <button class="btn btn-small" id="btn-dbg-start" title="启动调试会话">开始调试</button>
+          <button class="btn btn-small" id="btn-dbg-stop" title="停止并回收进程树">停止</button>
+        </div>
+        <div class="mem-add-row dbg-actions">
+          <button class="btn btn-small" id="btn-dbg-continue" title="继续（F5）">继续</button>
+          <button class="btn btn-small" id="btn-dbg-next" title="单步跳过">单步</button>
+          <button class="btn btn-small" id="btn-dbg-in" title="单步进入">步入</button>
+          <button class="btn btn-small" id="btn-dbg-out" title="单步跳出">步出</button>
+        </div>
+        <div class="mem-add-row dbg-thread-row">
+          <select id="dbg-thread" class="mem-input dbg-thread"
+                  title="暂停后选择一个线程，调用栈与变量跟随切换"></select>
+        </div>
+        <!-- 远程 attach（M18 / ADR-047）：默认只允许回环；非回环需 VIBE_DEBUG_REMOTE=1
+             且主机在 VIBE_DEBUG_REMOTE_HOSTS 内，拒绝原因由后端给出。 -->
+        <details class="dbg-attach">
+          <summary>附加到已运行的调试端口</summary>
+          <div class="mem-add-row">
+            <input id="dbg-attach-host" class="mem-input" type="text"
+                   placeholder="主机（默认 127.0.0.1）" value="127.0.0.1">
+            <input id="dbg-attach-port" class="mem-input dbg-line" type="number"
+                   min="1" placeholder="端口">
+            <button class="btn btn-small" id="btn-dbg-attach" title="附加（不新开监听端口）">附加</button>
+          </div>
+          <div class="dbg-remote-note" id="dbg-remote-note" hidden>
+            远程附加需 VIBE_DEBUG_REMOTE=1 且主机在允许列表
+          </div>
+        </details>
+      </div>
+      <div class="sb-caption">调用栈</div>
+      <div id="dbg-frames" class="dbg-frames"><div class="empty">未停在任何位置。</div></div>
+      <div class="sb-caption">变量</div>
+      <div id="dbg-vars" class="dbg-vars"><div class="empty">暂停后显示。</div></div>
+      <div class="sb-caption" id="dbg-memory-caption" hidden>内存</div>
+      <div id="dbg-memory" class="dbg-memory" hidden></div>
+      <div class="sb-caption">监视</div>
+      <div id="dbg-watch" class="dbg-watch"><div class="empty">暂停后自动求值。</div></div>
+      <div class="mem-add-row">
+        <input id="dbg-watch-input" class="mem-input" type="text" placeholder="要监视的表达式，如 len(items)">
+        <button class="btn btn-small" id="btn-dbg-watch-add" title="加入监视列表">添加</button>
+        <button class="btn btn-small" id="btn-dbg-watch-refresh" title="重新求值全部监视表达式">刷新</button>
+      </div>
+      <div class="sb-caption">调试控制台</div>
+      <div id="dbg-console" class="dbg-console"></div>
+      <div class="mem-add-row">
+        <input id="dbg-expr" class="mem-input" type="text" placeholder="表达式，如 user.name">
+        <button class="btn btn-small" id="btn-dbg-eval" title="在当前帧求值">求值</button>
+      </div>
+      <div class="sb-caption">断点 <span class="badge" id="dbg-bp-count">0</span></div>
+      <div id="dbg-breakpoints" class="dbg-breakpoints"><div class="empty">暂无断点。</div></div>
+      <div class="mem-add-row">
+        <input id="dbg-bp-file" class="mem-input" type="text" placeholder="文件（相对工作区）">
+        <input id="dbg-bp-line" class="mem-input dbg-line" type="number" min="1" placeholder="行号">
+        <button class="btn btn-small" id="btn-dbg-bp-add" title="在指定行加断点">加断点</button>
+      </div>
+      <details class="dbg-bp-more">
+        <summary>更多断点选项</summary>
+        <input id="dbg-bp-condition" class="mem-input" type="text"
+               placeholder="条件（如 i == 3；不支持时置灰）">
+        <input id="dbg-bp-hit" class="mem-input" type="text"
+               placeholder="命中次数（如 &gt;5、%3；不支持时置灰）">
+        <input id="dbg-bp-log" class="mem-input" type="text"
+               placeholder="日志模板（命中不暂停；不支持时置灰）">
+      </details>
+    </section>
+
+    <!-- 扩展目录（M17 / ADR-045）：目录 / 已装 / 指纹 / 一键安装。
+         扩展 == 声明式 MCP server 条目；目录随包分发、不联网、不执行插件代码。
+         外部工具仍走 mcp__<server>__<tool> 且恒 REVIEW（ADR-015）。 -->
+    <section class="sb-body" data-body="extensions" hidden>
+      <div class="sb-caption">扩展目录 <span class="badge" id="ext-count">0</span></div>
+      <div class="mcp-note">
+        只装「声明式 MCP server」：不联网检索、不执行插件代码；安装后外部工具仍恒需人工审批。
+      </div>
+      <div id="ext-list"><div class="empty">加载中…</div></div>
+      <div class="sb-caption">已安装与指纹</div>
+      <div id="ext-installed"><div class="empty">尚未安装扩展。</div></div>
+    </section>
+
+    <!-- 本地分发（M35-C）：默认关。完全离线 —— 导出/导入 `.vibepkg`，
+         逐项校验路径/大小/指纹/签名；扩展导入默认不重载，Skill 重启后生效；
+         外部工具调用仍恒 REVIEW（ADR-015 / ADR-011）。 -->
+    <section class="sb-body" data-body="distribution" hidden>
+      <div class="sb-caption">本地分发</div>
+      <div class="mcp-note" id="dist-status">加载中…</div>
+
+      <div class="sb-caption">导出（.vibepkg）</div>
+      <div class="dist-form">
+        <select id="dist-export-kind" class="mem-input">
+          <option value="agents">智能体档案</option>
+          <option value="skills">Skill 目录</option>
+          <option value="extensions">扩展清单</option>
+        </select>
+        <input id="dist-export-ids" class="mem-input" type="text"
+               placeholder="可选：ID 列表（逗号分隔，空 = 全部）">
+        <input id="dist-export-path" class="mem-input" type="text"
+               placeholder="可选：输出路径（空 = 默认目录）">
+        <label class="dist-check">
+          <input type="checkbox" id="dist-export-sign"> 签名（需已配置分发密钥）
+        </label>
+        <div class="mem-add-row">
+          <button class="btn btn-small" id="btn-dist-export">导出</button>
+        </div>
+      </div>
+
+      <div class="sb-caption">导入 / 预览</div>
+      <div class="dist-form">
+        <input id="dist-import-path" class="mem-input" type="text"
+               placeholder="包路径，或 http(s):// 地址">
+        <label class="dist-check">
+          <input type="checkbox" id="dist-import-overwrite"> 覆盖同名条目
+        </label>
+        <label class="dist-check">
+          <input type="checkbox" id="dist-import-reload"> 安装后重载扩展（默认不重载）
+        </label>
+        <div class="mem-add-row">
+          <button class="btn btn-small" id="btn-dist-inspect">预览</button>
+          <button class="btn btn-small" id="btn-dist-import">导入</button>
+        </div>
+      </div>
+      <div id="dist-result"></div>
+
+      <div class="sb-caption">内网静态源（index.json）</div>
+      <div class="dist-form">
+        <input id="dist-source" class="mem-input" type="text"
+               placeholder="file:///… 或 http://内网地址/…">
+        <div class="mem-add-row">
+          <button class="btn btn-small" id="btn-dist-index">列出</button>
+        </div>
+      </div>
+      <div id="dist-index"><div class="empty">尚未读取静态源。</div></div>
+    </section>
+
     <!-- 后台任务（M9-D）：用户本人发起的后台 Agent 任务。列表只回摘要（不含正文），
          状态随 task.state 事件实时更新；可请求取消。VIBE_ASYNC_AGENT=0 时整页签隐藏。 -->
     <section class="sb-body" data-body="tasks" hidden>
@@ -245,8 +666,12 @@
         <div class="mem-add-row">
           <button class="btn btn-small" id="btn-task-submit" title="提交后台任务">发起任务</button>
           <button class="btn btn-small" id="btn-task-refresh" title="刷新任务列表">刷新</button>
+          <!-- 看板（M35-E5）：只读聚合（排队 / 依赖 / 产物 / 失败原因），不新增执行入口。
+               仅在 VIBE_TASK_BOARD=1 时出现。 -->
+          <button class="btn btn-small" id="btn-task-board" title="切换看板视图" hidden>看板</button>
         </div>
       </div>
+      <div id="task-board" hidden></div>
       <div id="task-list"><div class="empty">暂无后台任务。</div></div>
     </section>
 
@@ -275,6 +700,38 @@
         <button class="icon-btn" id="btn-agent-new" title="新建智能体">＋</button>
       </div>
       <div id="agent-list"><div class="empty">暂无智能体档案。</div></div>
+
+      <!-- 外部发言后端（M34-B）：连接清单 + 用户级命令白名单。 -->
+      <div class="sb-caption">外部发言后端
+        <button class="icon-btn" id="btn-backend-new" title="添加外部后端">＋</button>
+        <button class="icon-btn" id="btn-backend-refresh" title="刷新">⟳</button>
+      </div>
+      <div id="backend-list"><div class="empty">暂无外部后端。</div></div>
+      <form id="backend-form" class="ma-form" hidden>
+        <div class="sb-caption" id="backend-form-title">添加外部后端</div>
+        <input class="mem-input" id="backend-id" type="text" maxlength="40"
+               placeholder="连接 id（字母 / 数字 / - / _）">
+        <input class="mem-input" id="backend-command" type="text" maxlength="40"
+               placeholder="命令，如 codex">
+        <textarea class="mem-input" id="backend-args" rows="2"
+                  placeholder="参数（每行一个，如 exec 与 -；可留空）"></textarea>
+        <label class="ws-label">
+          <input type="checkbox" id="backend-stream">
+          流式输出（讨论中按行增量显示；Codex 建议配合 exec --json）
+        </label>
+        <div class="mem-add-row">
+          <button class="btn btn-small" type="submit" id="btn-backend-save">保存</button>
+          <button class="btn btn-small" type="button" id="btn-backend-cancel">取消</button>
+        </div>
+      </form>
+      <div class="sb-caption">允许的命令白名单</div>
+      <div class="disc-row">
+        <input class="mem-input" id="backend-allowed" type="text"
+               placeholder="逗号分隔，如 codex,trae">
+        <button class="btn btn-small" id="btn-backend-allowed-save">保存</button>
+      </div>
+      <div class="set-note">白名单保存在用户级设置里；工作区里的连接清单不能给自己授权命令。</div>
+
       <form id="agent-form" class="ma-form" hidden>
         <div class="sb-caption" id="agent-form-title">新建智能体</div>
         <input class="mem-input" id="agent-name" type="text" maxlength="24"
@@ -283,6 +740,12 @@
                placeholder="角色，如「安全审查员」">
         <textarea class="mem-input" id="agent-prompt" rows="3"
                   placeholder="角色提示词（只读工具面，不会改盘）…"></textarea>
+        <div class="disc-row">
+          <label class="ws-label" for="agent-backend">发言后端</label>
+          <select class="mem-input" id="agent-backend">
+            <option value="builtin">内置（本机模型）</option>
+          </select>
+        </div>
         <label class="ws-label"><input type="checkbox" id="agent-enabled" checked> 启用</label>
         <div class="sb-caption">只读工具（一个都不选 = 不给工具）</div>
         <div class="ma-tools" id="agent-tools"></div>
@@ -298,20 +761,45 @@
       <div class="sb-caption">新讨论</div>
       <textarea id="disc-topic" class="mem-input" rows="2"
                 placeholder="议题：要一起解决什么问题？"></textarea>
-      <div class="sb-caption">参与者（至少 2 位）
-        <span class="badge" id="disc-participant-count">0</span>
-      </div>
-      <div class="ma-checklist" id="disc-participants">
-        <div class="empty">先创建智能体档案。</div>
-      </div>
       <div class="disc-row">
-        <label class="ws-label" for="disc-moderator">主持人</label>
-        <select id="disc-moderator" class="mem-input"></select>
+        <label class="ws-label" for="disc-mode">角色来源</label>
+        <select id="disc-mode" class="mem-input">
+          <option value="auto" selected>按议题自动识别</option>
+          <option value="manual">手动选择</option>
+        </select>
+      </div>
+      <div id="disc-auto">
+        <div id="disc-plan-box" hidden>
+          <div class="sb-caption">识别到的角色
+            <span class="badge" id="disc-plan-count">0</span>
+          </div>
+          <div class="disc-plan-list" id="disc-plan-list"></div>
+          <div class="disc-row">
+            <label class="ws-label" for="disc-plan-moderator">主持人</label>
+            <select id="disc-plan-moderator" class="mem-input"></select>
+          </div>
+          <div class="disc-plan-note" id="disc-plan-note"></div>
+          <div class="set-note">这些角色只用于本场讨论，不会写入智能体档案。</div>
+        </div>
+      </div>
+      <div id="disc-manual" hidden>
+        <div class="sb-caption">参与者（至少 2 位）
+          <span class="badge" id="disc-participant-count">0</span>
+        </div>
+        <div class="ma-checklist" id="disc-participants">
+          <div class="empty">先创建智能体档案，或切到「按议题自动识别」。</div>
+        </div>
+        <div class="disc-row">
+          <label class="ws-label" for="disc-moderator">主持人</label>
+          <select id="disc-moderator" class="mem-input"></select>
+        </div>
       </div>
       <div class="disc-row">
         <label class="ws-label" for="disc-rounds">轮次上限</label>
         <input id="disc-rounds" class="mem-input" type="number" min="1" max="3" value="2">
-        <button class="btn btn-small" id="btn-disc-start">开始讨论</button>
+        <button class="btn btn-small" id="btn-disc-start">识别角色并预览</button>
+        <button class="btn btn-small" id="btn-disc-launch" hidden>开始讨论</button>
+        <button class="btn btn-small" id="btn-disc-replan" hidden>重新识别</button>
       </div>
       <div class="sb-caption">最近讨论 <span class="badge" id="badge-discussions">0</span>
         <button class="icon-btn" id="btn-disc-refresh" title="刷新">⟳</button>
@@ -329,7 +817,7 @@
         <div class="disc-feed" id="disc-feed"></div>
         <div class="disc-userbar">
           <input id="disc-user-input" class="mem-input"
-                 placeholder="插话（下一个模型边界注入，优先级最高）">
+                 placeholder="插话（下一个模型边界注入；@名称 可指定回应者）">
           <button class="btn btn-small" id="btn-disc-send">插话</button>
         </div>
         <div class="sb-caption">结论
@@ -343,21 +831,45 @@
         <div class="disc-final" id="disc-final"><span class="empty">尚未产生结论。</span></div>
       </div>
     </section>
+
+    <!-- ═══════ 办公套件（P1/P1.5/P1.6/P2）：已升级为全屏工作面，见 editor-stack 内 office-* 视图 ═══════ -->
   </aside>
 
   <div class="sb-resizer" id="sb-resizer" title="拖动调整宽度"></div>
 
   <!-- ═══════════════════ 编辑器区 ═══════════════════ -->
   <main class="editor-stack" id="editor-stack" data-stage="editor">
-    <!-- 中间区三视图（浏览器 / 终端 / 编辑器）：同一时刻只显示一个主视图。
-         终端视图**复用**下面的底部面板并展开到全高，不复制第二份终端 DOM。 -->
+    <!-- 中间区三个面板：编辑器 / 浏览器 / 终端彼此独立，可同时出现。
+         浏览器在右侧分栏、终端在底部面板，切换不会顶掉编辑器，各自状态保留。 -->
     <div class="stage-tabs" id="stage-tabs" role="tablist" aria-label="中间区视图">
-      <button type="button" class="stage-tab" data-stage="browser" role="tab" aria-selected="false"
-              title="浏览器：打开本机跑起来的界面（http://127.0.0.1:&lt;端口&gt;）">浏览器</button>
-      <button type="button" class="stage-tab" data-stage="terminal" role="tab" aria-selected="false"
-              title="终端：把交互式终端展开到整个中间区">终端</button>
-      <button type="button" class="stage-tab is-active" data-stage="editor" role="tab" aria-selected="true"
-              title="编辑器：查看 / 编辑文件">编辑器</button>
+      <div class="stage-tab-list" id="stage-tab-list">
+        <button type="button" class="stage-tab" data-stage="browser" role="tab" aria-selected="false" hidden
+                title="浏览器：在右侧分栏打开本机跑起来的界面（http://127.0.0.1:&lt;端口&gt;），不影响编辑器">
+          <span class="stage-tab-label">浏览器</span>
+          <span class="stage-tab-close" data-close="browser" role="button" tabindex="0" title="关闭浏览器">×</span>
+        </button>
+        <button type="button" class="stage-tab" data-stage="terminal" role="tab" aria-selected="false" hidden
+                title="终端：展开底部终端面板，编辑器保持可见">
+          <span class="stage-tab-label">终端</span>
+          <span class="stage-tab-close" data-close="terminal" role="button" tabindex="0" title="关闭终端">×</span>
+        </button>
+        <!-- 协作记录详情：记录列表在设置里，点一条记录就在中间区整块打开详情。
+             未开启协作执行（VIBE_COLLABORATION=0）时这个页签不渲染。 -->
+        <button type="button" class="stage-tab" data-stage="collab" role="tab" aria-selected="false" hidden
+                id="stage-tab-collab"
+                title="协作详情：在中间区查看某条协作记录的完整任务与产物">
+          <span class="stage-tab-label">协作</span>
+          <span class="stage-tab-close" data-close="collab" role="button" tabindex="0" title="关闭协作">×</span>
+        </button>
+        <button type="button" class="stage-tab is-active" data-stage="editor" role="tab" aria-selected="true"
+                title="编辑器：文件编辑区（常驻页签）">
+          <span class="stage-tab-label">编辑器</span>
+        </button>
+      </div>
+      <!-- ＋ 添加视图：菜单项对齐 Trae（编辑器/文档/侧边对话/终端/代码变更/Figma/
+           智能体/MCP/插件市场/设置），另加浏览器与协作两个本机视图。 -->
+      <button type="button" class="stage-tab-add" id="stage-tab-add" title="打开视图">+</button>
+      <span class="spacer"></span>
     </div>
     <div class="edtabs" id="edtabs"></div>
     <div class="edtoolbar" id="edtoolbar" hidden>
@@ -377,6 +889,7 @@
               title="编辑模式：Tab 接受补全 / Ctrl+K 改写选区">编辑</button>
       <button class="tbtn" id="btn-save" hidden title="保存（Ctrl+S，乐观锁防覆盖）">保存</button>
     </div>
+    <div class="editor-row" id="editor-row">
     <div class="editor-host" id="editor-host">
       <!-- 欢迎页（默认标签） -->
       <div class="editor is-active" data-ed="welcome">
@@ -495,25 +1008,31 @@
             <div id="remote-conn-list"><div class="empty">加载中…</div></div>
             <div class="sb-caption">新增 / 编辑连接</div>
             <div class="remote-form" id="remote-add-form">
+              <input class="ws-input" id="rf-quick" type="text" spellcheck="false" autocomplete="off"
+                     placeholder="快速连接：user@host:port，或直接粘贴 ssh 命令">
               <input class="ws-input" id="rf-name" type="text" spellcheck="false" autocomplete="off"
-                     placeholder="名称（唯一，编辑时不可改）">
-              <input class="ws-input" id="rf-host" type="text" spellcheck="false" autocomplete="off"
-                     placeholder="主机 host，如 build-box 或 10.0.0.5">
-              <div class="remote-form-row">
-                <input class="ws-input" id="rf-user" type="text" spellcheck="false" autocomplete="off" placeholder="用户 user">
-                <input class="ws-input" id="rf-port" type="text" spellcheck="false" autocomplete="off" placeholder="端口 port">
-              </div>
-              <input class="ws-input" id="rf-root" type="text" spellcheck="false" autocomplete="off"
-                     placeholder="根目录 root（相对指到这台机器上的哪棵子树）">
-              <input class="ws-input" id="rf-identity" type="text" spellcheck="false" autocomplete="off"
-                     placeholder="私钥 identity_file（留空用 ssh 默认）">
-              <input class="ws-input" id="rf-proxy" type="text" spellcheck="false" autocomplete="off"
-                     placeholder="跳板 proxy_jump（可留空）">
-              <input class="ws-input" id="rf-policy" type="text" spellcheck="false" autocomplete="off"
-                     placeholder="host_key_policy（如 accept-new / strict）">
+                     placeholder="名称（留空按主机自动生成）">
               <label class="ws-label remote-check"><input type="checkbox" id="rf-allow-write"> 允许写（allow_write）</label>
               <label class="ws-label remote-check"><input type="checkbox" id="rf-allow-shell"> 允许执行命令（allow_shell）</label>
-              <input class="ws-input" id="rf-note" type="text" spellcheck="false" autocomplete="off" placeholder="备注 note（可留空）">
+              <button class="remote-adv-toggle" id="rf-adv-toggle" type="button" aria-expanded="false">高级选项 ▸</button>
+              <!-- 低频字段收在折叠区；编辑已有连接时自动展开回填 -->
+              <div class="remote-adv" id="rf-adv" hidden>
+                <input class="ws-input" id="rf-host" type="text" spellcheck="false" autocomplete="off"
+                       placeholder="主机 host，如 build-box 或 10.0.0.5">
+                <div class="remote-form-row">
+                  <input class="ws-input" id="rf-user" type="text" spellcheck="false" autocomplete="off" placeholder="用户 user">
+                  <input class="ws-input" id="rf-port" type="text" spellcheck="false" autocomplete="off" placeholder="端口 port">
+                </div>
+                <input class="ws-input" id="rf-root" type="text" spellcheck="false" autocomplete="off"
+                       placeholder="根目录 root（留空用 /）">
+                <input class="ws-input" id="rf-identity" type="text" spellcheck="false" autocomplete="off"
+                       placeholder="私钥 identity_file（留空用 ssh 默认）">
+                <input class="ws-input" id="rf-proxy" type="text" spellcheck="false" autocomplete="off"
+                       placeholder="跳板 proxy_jump（可留空）">
+                <input class="ws-input" id="rf-policy" type="text" spellcheck="false" autocomplete="off"
+                       placeholder="host_key_policy（留空用 accept-new）">
+                <input class="ws-input" id="rf-note" type="text" spellcheck="false" autocomplete="off" placeholder="备注 note（可留空）">
+              </div>
               <div class="remote-form-actions">
                 <button class="btn btn-small btn-primary" id="remote-conn-submit" title="新增或保存这条连接">保存连接</button>
                 <button class="btn btn-small" id="remote-conn-cancel" title="清空表单，回到「新增」">取消编辑</button>
@@ -522,6 +1041,404 @@
             </div>
           </div>
         </aside>
+      </div>
+      <!-- 办公套件全屏工作面（P1/P1.5/P1.6/P2）：与远程设备同款——活动栏按钮开/关，
+           主区全屏展示，不经过侧栏小面板。 -->
+      <div class="editor office-view" id="office-ppt" data-ed="ppt">
+        <div class="office-head">
+          <span class="office-title">📊 智能 PPT 生成</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="ppt" title="关闭 PPT 工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">主题 <span class="ppt-required">*</span></label>
+                <input type="text" class="ppt-input" id="ppt-topic" placeholder="例：人工智能行业年度趋势报告" maxlength="200">
+                <label class="ppt-label">参考材料（可选）</label>
+                <textarea class="ppt-input ppt-textarea" id="ppt-source" placeholder="粘贴文本、大纲或关键数据，AI 将基于此内容组织幻灯片…" rows="6"></textarea>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="ppt-upload-source">📎 上传文件</button>
+                  <span class="ppt-upload-hint">txt / md / docx / pptx / pdf ≤20MB，自动转文本填入</span>
+                  <input type="file" id="ppt-source-file" hidden accept=".txt,.md,.markdown,.docx,.pptx,.pdf">
+                </div>
+                <label class="ppt-label">模板（可选 · 按模板配色/字体生成其他主题）</label>
+                <div class="ppt-upload-row">
+                  <select class="ppt-input ppt-template-select" id="ppt-template">
+                    <option value="">不使用模板（自由风格）</option>
+                  </select>
+                  <button class="btn btn-small" id="ppt-upload-template">⬆ 上传 .pptx</button>
+                  <input type="file" id="ppt-template-file" hidden accept=".pptx">
+                </div>
+                <label class="ppt-label">页数</label>
+                <select class="ppt-input" id="ppt-pages">
+                  <option value="4">4 页（精简）</option>
+                  <option value="6" selected>6 页（标准）</option>
+                  <option value="8">8 页（详细）</option>
+                  <option value="10">10 页（完整）</option>
+                </select>
+                <div class="ppt-actions">
+                  <button class="btn btn-primary" id="ppt-generate-btn">生成 PPT</button>
+                  <button class="btn btn-small" id="ppt-cancel-btn" hidden>取消本次任务</button>
+                  <button class="btn btn-small" data-office-check="ppt">状态</button>
+                </div>
+              </div>
+              <div class="office-status" id="office-status-ppt"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="ppt-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <a class="btn btn-primary ppt-download" id="ppt-download" href="#" download>下载 .pptx</a>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="ppt-history">
+                <div class="ppt-history-title">历史生成</div>
+                <div class="ppt-history-list" id="ppt-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="editor office-view" id="office-meeting" data-ed="meeting">
+        <div class="office-head">
+          <span class="office-title">🎙️ 智能会议纪要</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="meeting" title="关闭会议纪要工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">上传录音文件（≤200MB）</label>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="mt-upload-btn">🎙️ 选择录音</button>
+                  <span class="ppt-upload-hint" id="mt-file-hint">wav / mp3 / flac / ogg / m4a</span>
+                  <input type="file" id="mt-file" hidden accept=".wav,.mp3,.flac,.ogg,.m4a,.aac,.wma">
+                </div>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check"><input type="checkbox" id="mt-diarize"> 说话人分离（声纹）</label>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-primary" id="mt-transcribe-btn" disabled>开始转写</button>
+                  <button class="btn btn-small" data-office-check="meeting">状态</button>
+                </div>
+              </div>
+              <div class="ppt-form">
+                <label class="ppt-label">实时字幕（系统音频直采）</label>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check"><input type="radio" name="mt-live-src" value="loopback" checked> 系统音频</label>
+                  <label class="ppt-check"><input type="radio" name="mt-live-src" value="mic"> 麦克风</label>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-primary" id="mt-live-start">开始字幕</button>
+                  <button class="btn btn-small" id="mt-live-stop" disabled>停止</button>
+                </div>
+                <div class="mt-live-caps" id="mt-live-caps" hidden></div>
+              </div>
+              <div class="office-status" id="office-status-meeting"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="mt-transcribe-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check"><input type="checkbox" id="mt-bilingual"> 中英双语纪要</label>
+                </div>
+                <button class="btn btn-primary" id="mt-summary-btn">生成纪要</button>
+              </div>
+              <div class="ppt-result" id="mt-summary-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <div class="ppt-actions">
+                  <button class="btn btn-small" id="mt-export-md">导出 Markdown</button>
+                  <button class="btn btn-small" id="mt-export-docx">导出 Word</button>
+                  <button class="btn btn-small" id="mt-export-srt">导出字幕 SRT</button>
+                </div>
+                <pre class="ppt-preview" id="mt-preview" hidden></pre>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="mt-history">
+                <div class="ppt-history-title">历史纪要</div>
+                <div class="ppt-history-list" id="mt-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="editor office-view" id="office-docformat" data-ed="docformat">
+        <div class="office-head">
+          <span class="office-title">📄 公文排版</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="docformat" title="关闭公文排版工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">粘贴文本（与上传文件二选一）</label>
+                <textarea class="ppt-input ppt-textarea" id="df-text" placeholder="直接粘贴公文内容，自动识别标题/四级序号/附件…" rows="8"></textarea>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="df-upload-btn">📄 上传文件排版</button>
+                  <span class="ppt-upload-hint">doc / docx / wps / txt / md ≤20MB</span>
+                  <input type="file" id="df-file" hidden accept=".doc,.docx,.wps,.txt,.md">
+                </div>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check"><input type="checkbox" id="df-punct"> 标点规范化</label>
+                  <label class="ppt-check"><input type="checkbox" id="df-table" checked> 表格自动调整</label>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-primary" id="df-run-btn">开始排版</button>
+                  <button class="btn btn-small" data-office-check="docformat">状态</button>
+                </div>
+              </div>
+              <div class="office-status" id="office-status-docformat"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="df-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <a class="btn btn-primary ppt-download" id="df-download" href="#">下载 .docx</a>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="df-history">
+                <div class="ppt-history-title">历史排版</div>
+                <div class="ppt-history-list" id="df-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="editor office-view" id="office-convert" data-ed="convert">
+        <div class="office-head">
+          <span class="office-title">🔄 文档转换</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="convert" title="关闭文档转换工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">上传 PDF / 图片（≤50MB）</label>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="cv-upload-btn">📄 选择文件转换</button>
+                  <span class="ppt-upload-hint">电子版直转 · 扫描件 OCR 重建</span>
+                  <input type="file" id="cv-file" hidden accept=".pdf,.png,.jpg,.jpeg,.bmp,.tif,.tiff">
+                </div>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check"><input type="radio" name="cv-mode" value="auto" checked> 自动路由</label>
+                  <label class="ppt-check"><input type="radio" name="cv-mode" value="direct"> 仅直转</label>
+                  <label class="ppt-check"><input type="radio" name="cv-mode" value="ocr"> 强制 OCR</label>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-small" data-office-check="convert">状态</button>
+                </div>
+              </div>
+              <div class="office-status" id="office-status-convert"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="cv-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <a class="btn btn-primary ppt-download" id="cv-download" href="#">下载 .docx</a>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="cv-history">
+                <div class="ppt-history-title">历史转换</div>
+                <div class="ppt-history-list" id="cv-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- 军标排版（P2 钩子①）：GJB 规则 + 密级标识注入 -->
+      <div class="editor office-view" id="office-gjb" data-ed="gjb">
+        <div class="office-head">
+          <span class="office-title">🛡️ 军标排版</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="gjb" title="关闭军标排版工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">上传文件（docx/txt/md，≤20MB）</label>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="gj-upload-btn">📄 选择文件排版</button>
+                  <span class="ppt-upload-hint">页边距 · 页码 · 密级标识</span>
+                  <input type="file" id="gj-file" hidden accept=".docx,.txt,.md">
+                </div>
+                <label class="ppt-label">文种</label>
+                <div class="ppt-upload-row">
+                  <select id="gj-doctype" class="ppt-input">
+                    <option value="">通用（默认标题规则）</option>
+                    <option value="技术方案">技术方案</option>
+                    <option value="研制总结">研制总结</option>
+                    <option value="试验报告">试验报告</option>
+                    <option value="公文">公文</option>
+                  </select>
+                </div>
+                <label class="ppt-label">密级标识（注入页眉左上角）</label>
+                <div class="ppt-upload-row">
+                  <select id="gj-class" class="ppt-input">
+                    <option value="">不标注</option>
+                    <option value="秘密">秘密★</option>
+                    <option value="机密">机密★</option>
+                    <option value="绝密">绝密★</option>
+                  </select>
+                  <input type="text" id="gj-period" class="ppt-input" placeholder="期限（默认：10/20/30年）" style="max-width:180px">
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-small" data-office-check="gjb">状态</button>
+                </div>
+              </div>
+              <div class="office-status" id="office-status-gjb"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="gj-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <a class="btn btn-primary ppt-download" id="gj-download" href="#">下载 .docx</a>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="gj-history">
+                <div class="ppt-history-title">历史军标文档</div>
+                <div class="ppt-history-list" id="gj-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- 涉密审查（P2 钩子②）：规则引擎 + LLM 语义双通道 -->
+      <div class="editor office-view" id="office-secret" data-ed="secret">
+        <div class="office-head">
+          <span class="office-title">🔒 涉密审查</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="secret" title="关闭涉密审查工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">上传待审文件（docx/txt/md）</label>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="sc-upload-btn">📄 选择文件审查</button>
+                  <span class="ppt-upload-hint">敏感词 · 特征模式 · 语义审查</span>
+                  <input type="file" id="sc-file" hidden accept=".docx,.txt,.md">
+                </div>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check"><input type="checkbox" id="sc-llm" checked> 启用 LLM 语义审查（较慢）</label>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-small" data-office-check="secret">状态</button>
+                </div>
+              </div>
+              <div class="office-status" id="office-status-secret"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="sc-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <a class="btn btn-primary ppt-download" id="sc-download" href="#">下载审查报告</a>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="sc-history">
+                <div class="ppt-history-title">历史审查报告</div>
+                <div class="ppt-history-list" id="sc-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- AI 出题（P2 钩子③）：资料 → LLM 试题 → Word 试卷 -->
+      <div class="editor office-view" id="office-quiz" data-ed="quiz">
+        <div class="office-head">
+          <span class="office-title">📝 AI 出题</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="quiz" title="关闭 AI 出题工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">资料文件（docx/txt/md，或直接粘贴文本）</label>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="qz-upload-btn">📄 选择资料文件</button>
+                  <input type="file" id="qz-file" hidden accept=".docx,.txt,.md">
+                </div>
+                <textarea id="qz-text" class="ppt-input" rows="6" placeholder="或在此粘贴资料内容…"></textarea>
+                <label class="ppt-label">试卷标题</label>
+                <input type="text" id="qz-title" class="ppt-input" placeholder="如：某型装备操作培训考核">
+                <label class="ppt-label">题型数量</label>
+                <div class="ppt-upload-row">
+                  <label class="ppt-check">单选 <input type="number" id="qz-single" value="4" min="0" max="20" style="width:52px"></label>
+                  <label class="ppt-check">多选 <input type="number" id="qz-multiple" value="2" min="0" max="20" style="width:52px"></label>
+                  <label class="ppt-check">填空 <input type="number" id="qz-blank" value="4" min="0" max="20" style="width:52px"></label>
+                  <label class="ppt-check">简答 <input type="number" id="qz-short" value="2" min="0" max="20" style="width:52px"></label>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-primary btn-small" id="qz-generate-btn">🚀 生成试卷</button>
+                  <button class="btn btn-small" data-office-check="quiz">状态</button>
+                </div>
+              </div>
+              <div class="office-status" id="office-status-quiz"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="qz-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <a class="btn btn-primary ppt-download" id="qz-download" href="#">下载 Word 试卷</a>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="qz-history">
+                <div class="ppt-history-title">历史试卷</div>
+                <div class="ppt-history-list" id="qz-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- 文档纠错（P3）：上传文稿 → LLM 分段审校 → 报告 + 修订稿 -->
+      <div class="editor office-view" id="office-proof" data-ed="proof">
+        <div class="office-head">
+          <span class="office-title">✅ 文档纠错</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" data-office-close="proof" title="关闭文档纠错工作面（Esc）">✕</button>
+        </div>
+        <div class="office-body">
+          <div class="office-grid">
+            <div class="office-col office-col-form">
+              <div class="ppt-form">
+                <label class="ppt-label">上传待校对文稿（docx/txt/md）</label>
+                <div class="ppt-upload-row">
+                  <button class="btn btn-small" id="pf-upload-btn">📄 选择文件校对</button>
+                  <span class="ppt-upload-hint">错别字 · 语病 · 标点 · 数字单位 · 术语 · 规范表达</span>
+                  <input type="file" id="pf-file" hidden accept=".docx,.txt,.md">
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-small" data-office-check="proof">状态</button>
+                </div>
+                <div class="set-note">审校由当前模型逐段完成，长文稿耗时较长；修订稿只应用全文唯一命中的替换。</div>
+              </div>
+              <div class="office-status" id="office-status-proof"><span class="empty">尚未检查。</span></div>
+              <div class="ppt-result" id="pf-result" hidden>
+                <div class="ppt-result-msg"></div>
+                <div class="ppt-upload-row">
+                  <a class="btn btn-primary ppt-download" id="pf-download" href="#">下载审校报告</a>
+                  <a class="btn btn-small ppt-download" id="pf-download-revised" href="#" hidden>下载修订稿</a>
+                  <a class="btn btn-small ppt-download" id="pf-download-pending" href="#" hidden>待确认清单</a>
+                </div>
+              </div>
+              <!-- 标注闭环：待确认 → 真错/误报 → 生成规则与白名单，下次审校自动生效 -->
+              <div class="pf-review" id="pf-review">
+                <div class="ppt-history-title">
+                  待确认标注（沉淀规则与白名单）
+                  <span class="pf-review-stat" id="pf-review-stat"></span>
+                </div>
+                <div class="pf-list" id="pf-review-list">
+                  <div class="set-note">暂无待确认项。审校后自动汇总。</div>
+                </div>
+                <div class="ppt-actions">
+                  <button class="btn btn-small" id="pf-rules-build">生成规则与白名单</button>
+                  <a class="btn btn-small pf-rules-dl" id="pf-rules-md" href="#" hidden>规则说明</a>
+                  <a class="btn btn-small pf-rules-dl" id="pf-rules-json" href="#" hidden>rules.json</a>
+                </div>
+              </div>
+            </div>
+            <div class="office-col office-col-history">
+              <div class="ppt-history" id="pf-history">
+                <div class="ppt-history-title">历史审校记录</div>
+                <div class="ppt-history-list" id="pf-history-list"><span class="empty">暂无记录。</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
       <!-- 动态编辑器标签由 app.js 插入 -->
     </div>
@@ -568,6 +1485,22 @@
       </div>
     </div>
 
+    <!-- 补全附带编辑（M35-E1）：additionalTextEdits 必须显式预览后一次性应用，
+         绝不静默改动光标之外的其它行。复用重命名条的 diff 卡片样式。 -->
+    <div class="rewrite-bar" id="completion-edits" hidden>
+      <div class="rw-head">
+        <span class="rw-title">补全附带修改</span>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="btn-ce-cancel" title="关闭（Esc）">🞫</button>
+      </div>
+      <div class="hunk-list" id="completion-edits-list"></div>
+      <div class="rw-foot">
+        <span class="rw-hint" id="completion-edits-hint"></span>
+        <span class="spacer"></span>
+        <button class="tbtn" id="btn-ce-apply" disabled>应用</button>
+      </div>
+    </div>
+
     <!-- 浏览器视图：内嵌本机跑起来的应用（与「本机应用」预览共用同一条门控与
          跨源隔离；地址校验在服务端 /api/preview/external，界面不自己拼"能开什么"）。 -->
     <section class="browser-pane" id="browser-pane" aria-label="浏览器">
@@ -587,9 +1520,8 @@
       </div>
     </section>
 
-    <!-- 底部面板：终端 / 输出 -->
+    <!-- 终端视图：复用同一份终端面板，整区显示；DOM 只有一份，切走再切回缓冲还在 -->
     <div class="bottom-panel" id="bottom-panel">
-      <div class="panel-resizer" id="bottom-resizer" title="拖动调整面板高度"></div>
       <div class="bp-head">
         <button class="bp-tab" data-bp="terminal">终端</button>
         <button class="bp-tab is-active" data-bp="output">输出</button>
@@ -616,6 +1548,38 @@
         <div class="term" id="output"><div class="term-line is-dim">系统通知与运行日志会显示在这里。</div></div>
       </div>
     </div>
+
+    <!-- 协作详情视图：与浏览器/终端同一套整区互斥切换（只改 data-stage）。
+         记录列表在左侧栏，这里只负责「某一条」的完整信息：概览 + 逐个任务卡 +
+         产物预览。详情本身不常驻重建以外的状态，切回来时按 collabCurrent 重新渲染。 -->
+    <section class="collab-pane" id="collab-pane" aria-label="协作详情">
+      <div class="collab-head">
+        <span class="collab-title" id="collab-title">协作详情</span>
+        <span class="chip" id="collab-state-chip" hidden></span>
+        <span class="spacer"></span>
+        <button class="tbtn" id="btn-collab-stop" hidden title="停止执行；已完成的产物保留">停止</button>
+        <button class="tbtn" id="btn-collab-apply" hidden title="把已验收成果写入工作区：先预览冲突，再审批，可回滚">应用到工作区</button>
+        <button class="tbtn" id="btn-collab-rollback" hidden title="撤回本次应用：还原备份，删除新增文件">回滚应用</button>
+        <button class="tbtn" id="btn-collab-deliver" hidden title="全部任务通过验收后可交付">审查并交付</button>
+        <button class="tbtn" id="btn-collab-refresh" hidden title="重新读取这条记录">刷新</button>
+        <button class="tbtn" id="btn-collab-archive" hidden title="归档后从默认列表隐藏，可在「设置 → 协作执行」的「已归档」里找回">归档</button>
+        <button class="tbtn" id="btn-collab-back" title="回到编辑器">返回编辑器</button>
+      </div>
+      <div class="collab-body" id="collab-detail-body">
+        <div class="empty">在「设置 → 协作执行」里选一条记录查看详情。</div>
+      </div>
+      <!-- 产物预览抽屉：点任务卡里的「查看」从这里滑出，不再往卡片里堆 <pre> -->
+      <aside class="collab-drawer" id="collab-drawer" hidden aria-label="产物预览">
+        <div class="collab-drawer-head">
+          <span class="collab-drawer-title" id="collab-drawer-title">产物预览</span>
+          <button type="button" class="tbtn" id="btn-collab-drawer-close">关闭</button>
+        </div>
+        <div class="collab-drawer-body">
+          <pre class="collab-drawer-text" id="collab-drawer-text"></pre>
+        </div>
+      </aside>
+    </section>
+    </div>
   </main>
 
   <div class="chat-resizer" id="chat-resizer" title="拖动调整宽度"></div>
@@ -626,6 +1590,7 @@
       <span class="chat-title">对话</span>
       <span class="chat-mode">AGENT</span>
       <span class="spacer"></span>
+      <button class="icon-btn" id="btn-skill-capture" title="把本次任务对话固化为可复用 Skill">✦ 固化为 Skill</button>
       <button class="icon-btn" id="btn-chat-clear" title="清空当前视图（不影响后端会话）">🞫</button>
     </div>
 
@@ -674,11 +1639,13 @@
           <div class="mention-head" id="skill-pop-head"></div>
           <div class="mention-list" id="skill-pop-list"></div>
         </div>
-        <textarea id="input" rows="1" placeholder="描述你想让 Agent 做的事…（Enter 发送，@ 引用文件/符号/目录）"></textarea>
-        <!-- 多模态输入（P1-10）：仅在 VIBE_VISION 非 off 时显示；也可直接粘贴图片 -->
-        <button class="btn btn-small" id="btn-image" type="button" hidden
-                title="选一张图片（需 VIBE_VISION 开启；也可直接粘贴图片）">选图</button>
-        <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        <textarea id="input" rows="1" placeholder="描述你想让 Agent 做的事…（Enter 发送，@ 引用文件/符号/目录，可直接拖入文件）"></textarea>
+        <!-- 附件（文件 / 图片）：图片走 /api/upload-image（需 VIBE_VISION 开启），
+             其他文件走 /api/upload-file；两者都落 host 侧 .vibe/ 并转成引用 chip，
+             随消息交给既有引用通道，不新开数据通路。也可直接粘贴图片。 -->
+        <button class="btn btn-small" id="btn-attach" type="button"
+                title="上传文件或图片（也可直接粘贴图片）">＋ 附件</button>
+        <input type="file" id="attach-input" multiple hidden>
         <button class="btn btn-primary" id="btn-send" disabled>发送</button>
         <!-- 暂停（交互增强一）：与发送同一位置常驻，执行中随时可截止当前任务。
              它与顶部「■ 中断」共用同一个 /api/interrupt，不另开通道；
@@ -760,6 +1727,22 @@
       <div class="modal-actions">
         <button class="btn btn-ghost" id="btn-cp-close">关闭</button>
         <button class="btn btn-primary" id="btn-cp-confirm" disabled>确认回滚</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 应用内输入 / 确认弹窗：原生 prompt/confirm 在预览沙箱里会被静默拦掉 -->
+<div class="modal-backdrop" id="ask-modal" hidden>
+  <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+    <div class="modal-head"><h2 id="ask-title">—</h2></div>
+    <div class="modal-reason" id="ask-message" hidden>—</div>
+    <input class="mem-input" id="ask-input" type="text" autocomplete="off" spellcheck="false" hidden>
+    <div class="modal-foot">
+      <div class="modal-hint"><span><kbd>Esc</kbd> 取消</span><span><kbd>Enter</kbd> 确定</span></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="btn-ask-cancel">取消</button>
+        <button class="btn btn-primary" id="btn-ask-confirm">确定</button>
       </div>
     </div>
   </div>
@@ -881,17 +1864,37 @@
      解释器段只在桌面壳里出现（window.vibeShell），保存走壳的配置桥 + 重启应用；
      浏览器里没有那座桥，该段整体隐藏。 -->
 <div class="modal-backdrop" id="settings-modal" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="set-title">
+  <div class="modal modal-settings" role="dialog" aria-modal="true" aria-labelledby="set-title">
     <div class="modal-head">
-      <span class="risk-badge" data-r="SAFE">MODEL</span>
-      <h2 id="set-title">模型设置</h2>
+      <span class="risk-badge" data-r="SAFE">SETTINGS</span>
+      <h2 id="set-title">设置</h2>
       <span class="modal-tool" id="set-path">—</span>
     </div>
     <div class="modal-reason" id="set-warning">
-      保存后<b>立即生效</b>并保留当前对话；任务执行中不可修改。这里写的是本机用户级设置
-      （环境变量优先级更高，被锁定的字段已置灰）。
+      改动 / 工具箱 / 审计 / 历史对话 / Git / 测试 / 记忆 / MCP / 代码智能 / 诊断 /
+      智能体档案 / 讨论 / 协作执行 已从左侧活动栏迁到这里；左侧分区切换，右侧是原面板。
+      模型设置保存后<b>立即生效</b>并保留当前对话（环境变量优先级更高，被锁定的字段已置灰）。
     </div>
-    <div class="ws-body">
+    <div class="set-layout">
+      <nav class="set-nav" id="set-nav" aria-label="设置分区">
+        <button type="button" class="set-nav-item is-active" data-sec="model">模型与服务</button>
+        <button type="button" class="set-nav-item" data-sec="changes">改动</button>
+        <button type="button" class="set-nav-item" data-sec="tools">工具箱</button>
+        <button type="button" class="set-nav-item" data-sec="audit">审计</button>
+        <button type="button" class="set-nav-item" data-sec="history">历史对话</button>
+        <button type="button" class="set-nav-item" data-sec="git">Git</button>
+        <button type="button" class="set-nav-item" data-sec="tests">测试</button>
+        <button type="button" class="set-nav-item" data-sec="memory">记忆</button>
+        <button type="button" class="set-nav-item" data-sec="mcp">MCP 服务</button>
+        <button type="button" class="set-nav-item" data-sec="skills">Skill 工作流</button>
+        <button type="button" class="set-nav-item" data-sec="language">代码智能</button>
+        <button type="button" class="set-nav-item" data-sec="diagnostics">诊断</button>
+        <button type="button" class="set-nav-item" data-sec="agents">智能体档案</button>
+        <button type="button" class="set-nav-item" data-sec="discussions">讨论</button>
+        <button type="button" class="set-nav-item" data-sec="collaborations">协作执行</button>
+      </nav>
+      <div class="set-pane" id="set-pane">
+    <div class="ws-body" data-sec="model">
       <div class="sb-caption">服务商预设</div>
       <div class="set-presets" id="set-presets">
         <button type="button" class="set-preset" data-preset="ollama">Ollama（本地）</button>
@@ -938,6 +1941,27 @@
         <span class="set-msg" id="set-msg"></span>
       </div>
 
+      <!-- 模型档案（P3+）：常用自定义端点清单，保存多个、下次直接选用。
+           清单落 ~/.vibe/model_profiles.json；界面只回掩码密钥。 -->
+      <div class="sb-caption">常用模型档案（可保存多个自定义端点）</div>
+      <div class="set-row">
+        <input class="ws-input" id="set-profile-name" type="text" spellcheck="false"
+               autocomplete="off" placeholder="档案名（留空则用模型名）">
+        <button type="button" class="ws-pick" id="btn-set-profile-save">保存当前为档案</button>
+      </div>
+      <div class="pf-list" id="set-profile-list">
+        <div class="set-note">暂无档案。保存后下次可直接一键选用。</div>
+      </div>
+
+      <div class="sb-caption">图片输入（多模态）</div>
+      <label class="ws-label" for="set-vision">图片输入模式</label>
+      <select class="ws-input" id="set-vision">
+        <option value="off">off —— 关闭（默认；图片不会作为输入发给模型）</option>
+        <option value="auto">auto —— 自动（模型不支持时自动回退纯文本）</option>
+        <option value="on">on —— 开启（模型必须支持图片输入）</option>
+      </select>
+      <div class="set-note">开启后拖入 / 选择的图片会与话术一起发往模型端点；请确认当前模型支持多模态。</div>
+
       <div class="sb-caption">补全（FIM）</div>
       <label class="ws-label ws-check" for="set-fim">
         <input type="checkbox" id="set-fim"> 启用 FIM 补全（关闭则回退 chat 补全）
@@ -961,8 +1985,9 @@
       <select class="ws-input" id="set-web-provider">
         <option value="gateway">gateway（治理面中转，客户端零密钥零公网出口）</option>
         <option value="searxng">searxng（自部署 SearXNG JSON 端点）</option>
+            <option value="bing">bing（网页检索，免 API Key，需可访问外网）</option>
       </select>
-      <label class="ws-label" for="set-web-url">SearXNG JSON 端点（provider=searxng 时生效）</label>
+      <label class="ws-label" for="set-web-url">搜索端点（searxng 必填；bing 可留空走 www.bing.com，也可指向内网镜像）</label>
       <input class="ws-input" id="set-web-url" type="text" spellcheck="false" autocomplete="off"
              placeholder="例如 http://127.0.0.1:8888/search">
       <div class="set-note" id="set-web-endpoint">搜索端点：—</div>
@@ -986,6 +2011,34 @@
       <input class="ws-input" id="set-web-results" type="number" min="1" max="20"
              step="1" placeholder="8">
 
+      <div class="sb-caption">多智能体</div>
+      <label class="ws-label ws-check" for="set-multi-agent">
+        <input type="checkbox" id="set-multi-agent">
+        启用多智能体讨论 —— 打开左侧「智能体」档案与「讨论」页签
+        （环境变量 VIBE_MULTI_AGENT 优先）
+      </label>
+      <label class="ws-label ws-check" for="set-collaboration">
+        <input type="checkbox" id="set-collaboration">
+        启用协作执行 —— 输入框上方出现「单智能体 / 多智能体」切换，并打开「协作」页签
+        （环境变量 VIBE_COLLABORATION 优先）
+      </label>
+      <div class="set-note">两项默认关闭；保存后立即生效。正在进行的讨论 / 协作任务不允许被关闭；协作执行仅支持本地工作区。</div>
+
+      <div id="set-connector" hidden>
+        <div class="sb-caption">办公生态连接器</div>
+        <label class="ws-label" for="set-connector-provider">渠道</label>
+        <select class="ws-input" id="set-connector-provider">
+          <option value="feishu">飞书</option>
+          <option value="wecom">企业微信</option>
+          <option value="dingtalk">钉钉</option>
+        </select>
+        <label class="ws-label" for="set-connector-webhook">机器人 webhook（只在本机保存）</label>
+        <input class="ws-input" id="set-connector-webhook" type="password" spellcheck="false"
+               autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
+        <div class="set-note" id="set-connector-note">只发送任务 / 审批 / 结果的通知与本地链接，不发送代码正文、diff 或 prompt。</div>
+        <button type="button" class="btn btn-ghost" id="btn-connector-test">发送测试通知</button>
+      </div>
+
       <label class="ws-label" for="set-workspace">工作区（留空保持不变）</label>
       <div class="ws-path-row">
         <span class="set-note">切换工作区会重启上下文：新建会话、审计链改向新目录</span>
@@ -1006,6 +2059,23 @@
       </div>
 
       <div class="ws-error" id="set-error" hidden></div>
+    </div>
+      <!-- 迁移分区的挂载点：打开设置时把原 .sb-body 节点搬进对应 host，
+           关闭时搬回侧栏原位。节点只移动、不复制，既有 id / 事件绑定全部保留。 -->
+      <div class="set-host" data-host="changes" hidden></div>
+      <div class="set-host" data-host="tools" hidden></div>
+      <div class="set-host" data-host="audit" hidden></div>
+      <div class="set-host" data-host="history" hidden></div>
+      <div class="set-host" data-host="git" hidden></div>
+      <div class="set-host" data-host="tests" hidden></div>
+      <div class="set-host" data-host="memory" hidden></div>
+      <div class="set-host" data-host="mcp" hidden></div>
+      <div class="set-host" data-host="language" hidden></div>
+      <div class="set-host" data-host="diagnostics" hidden></div>
+      <div class="set-host" data-host="agents" hidden></div>
+      <div class="set-host" data-host="discussions" hidden></div>
+      <div class="set-host" data-host="collaborations" hidden></div>
+      </div>
     </div>
     <div class="modal-foot">
       <div class="modal-hint"><span><kbd>Esc</kbd> 关闭</span><span><kbd>Enter</kbd> 保存</span></div>
@@ -1072,6 +2142,48 @@
   </div>
 </div>
 
+<!-- 对话固化为 Skill 预览（M36-A）：模型蒸馏出的 SKILL.md 草稿在此可编辑，
+     确认后才写入技能目录。这是「用户本人动作」：只写文件，不改 skills_enabled。 -->
+<div class="modal-backdrop" id="skill-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="skill-modal-title">
+    <div class="modal-head">
+      <span class="risk-badge" data-r="REVIEW">SKILL</span>
+      <h2 id="skill-modal-title">固化为 Skill</h2>
+      <span class="modal-tool">可复用工作流</span>
+    </div>
+    <div class="modal-reason">
+      下面是从<b>本次任务对话</b>蒸馏出的可复用步骤。请审阅、修改后再保存——
+      保存只写入 <code>.vibe/skills/&lt;名称&gt;/SKILL.md</code>，<b>不会</b>自动启用；
+      启用请到「设置 → Skill 工作流」打开开关。
+    </div>
+    <div class="ws-body">
+      <label class="ws-label" for="skill-f-name">名称</label>
+      <input class="ws-input" id="skill-f-name" type="text" spellcheck="false" autocomplete="off"
+             placeholder="例如 为Python项目补全类型注解">
+
+      <label class="ws-label" for="skill-f-desc">描述（一句话：何时该用）</label>
+      <input class="ws-input" id="skill-f-desc" type="text" spellcheck="false" autocomplete="off"
+             placeholder="例如 需要给函数和变量补全类型注解时">
+
+      <label class="ws-label" for="skill-f-body">正文（可复用步骤，Markdown）</label>
+      <textarea class="ws-input skill-body" id="skill-f-body" rows="16" spellcheck="false"></textarea>
+
+      <label class="ws-label skill-overwrite" for="skill-f-overwrite">
+        <input type="checkbox" id="skill-f-overwrite"> 覆盖同名技能
+      </label>
+
+      <div class="ws-error" id="skill-error" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <div class="modal-hint"><span><kbd>Esc</kbd> 关闭</span><span><kbd>Ctrl+Enter</kbd> 保存</span></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="btn-skill-cancel">取消</button>
+        <button class="btn btn-primary" id="btn-skill-save">保存技能</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- 治理面登录（M3+）：把「填地址 → 密码登录 / 邀请码注册 → 热接入」做成闭环，
      桌面端不必再「先用 CLI 登录、再重启」。登录是「用户本人动作」（ADR-011）：
      不弹审批浮层，但任务执行中会被拒（409）。令牌由后端写进用户级凭证文件，
@@ -1088,14 +2200,6 @@
       这是「用户本人动作」，不弹审批浮层；任务执行中不可登录 / 退出。
     </div>
     <div class="ws-body">
-      <label class="ws-label" for="gov-server">治理面地址</label>
-      <div class="ws-path-row">
-        <span class="set-note">保存后<b>重启应用</b>生效；本次登录直接用这里填的地址</span>
-        <button type="button" class="ws-pick" id="btn-gov-save-server" hidden>保存地址</button>
-      </div>
-      <input class="ws-input" id="gov-server" type="text" spellcheck="false" autocomplete="off"
-             placeholder="https://vibe.内网域名">
-
       <div class="sb-caption">密码登录</div>
       <label class="ws-label" for="gov-email">邮箱</label>
       <input class="ws-input" id="gov-email" type="text" spellcheck="false" autocomplete="username">
@@ -1105,17 +2209,6 @@
         <button type="button" class="ws-pick" id="btn-gov-login">登录</button>
         <button type="button" class="ws-pick" id="btn-gov-logout" hidden>退出登录</button>
         <span class="set-msg" id="gov-msg"></span>
-      </div>
-
-      <div class="sb-caption">邀请码注册（首次加入团队）</div>
-      <label class="ws-label" for="gov-token">邀请码</label>
-      <input class="ws-input" id="gov-token" type="text" spellcheck="false" autocomplete="off"
-             placeholder="由管理员发放">
-      <label class="ws-label" for="gov-name">显示名（可选）</label>
-      <input class="ws-input" id="gov-name" type="text" spellcheck="false" autocomplete="off">
-      <div class="set-row">
-        <button type="button" class="ws-pick" id="btn-gov-register">用邀请码注册</button>
-        <span class="set-msg" id="gov-reg-msg"></span>
       </div>
 
       <div class="ws-error" id="gov-error" hidden></div>
@@ -1169,6 +2262,41 @@
   </div>
 </div>
 
+<!-- 快速打开（M25）：Ctrl+P 文件 / Ctrl+T 全仓符号。只读、零构建。
+     文件模式只列本机工作区；符号模式先走 LSP，服务器不支持时后端降级为本地扫描。 -->
+<div class="palette-backdrop" id="quick-open" hidden>
+  <div class="palette quick-open" role="dialog" aria-modal="true" aria-label="快速打开">
+    <div class="quick-open-head">
+      <span id="quick-open-mode">文件</span>
+      <span class="quick-open-note" id="quick-open-note"></span>
+    </div>
+    <input type="text" id="quick-open-input" autocomplete="off" spellcheck="false"
+           placeholder="输入文件名…（↑↓ 选择 · Enter 打开 · Esc 关闭）">
+    <div class="palette-list" id="quick-open-list"></div>
+  </div>
+</div>
+
+<!-- 阅读辅助（M26）：悬停文档与参数提示。都是只读浮层，不拦编辑。
+     内容来自语言服务器，只按文本 / markdown 渲染；其中的命令与链接一律不执行。 -->
+<div class="hover-card" id="hover-card" hidden>
+  <div class="hover-head" id="hover-head" hidden></div>
+  <div class="hover-body" id="hover-body"></div>
+  <div class="hover-foot" id="hover-foot" hidden>内容已截断</div>
+</div>
+
+<div class="sig-card" id="sig-card" hidden>
+  <div class="sig-label" id="sig-label"></div>
+  <ul class="sig-params" id="sig-params" hidden></ul>
+  <div class="sig-doc" id="sig-doc" hidden></div>
+</div>
+
+<!-- 符号补全（M28）：语言服务器候选列表。只读查询、只插入文本；
+     不执行 additionalTextEdits，也不写盘。最多 200 条，超出在底部如实提示。 -->
+<div class="completion-pop" id="completion-pop" hidden>
+  <div class="completion-list" id="completion-list"></div>
+  <div class="completion-foot" id="completion-foot" hidden>仅显示前 200 项</div>
+</div>
+
 <!-- 命令面板（P2-13）：Ctrl/Cmd+Shift+P 打开。可搜索、可执行所有界面动作。
      列表分组显示；↑↓ 移动、Enter 执行、Esc 关闭、点击遮罩关闭。 -->
 <div class="palette-backdrop" id="palette" hidden>
@@ -1179,46 +2307,20 @@
   </div>
 </div>
 
-<!-- 启动登录门（强制登录）：未接入治理面时全屏遮住工作区 —— 「一进软件先登录，
-     每个人用自己的账号密码」。登录成功后热接入并隐藏（会话/检查点/审计链原样保留）。
-     令牌只在后端与用户级凭证文件，界面只显示掩码视图。地址可保存进桌面壳 config.json。 -->
+<!-- 启动登录门：只在「已接入治理面但没登录」时出现 —— 「一进软件先登录，
+     每个人用自己的账号密码」。服务器地址由部署方写进 config.json / VIBE_SERVER_URL，
+     不在登录界面让用户填；账号由管理员开通，界面也不做自助注册。
+     令牌只在后端与用户级凭证文件，界面只显示掩码视图。 -->
 <div class="gate" id="login-gate" hidden>
   <div class="gate-card">
     <div class="gate-brand"><span class="gate-mark">⚡</span> Vibe Coding</div>
     <div class="gate-sub">登录后开始工作 · 每个人使用自己的账号</div>
 
-    <div class="gate-tabs" role="tablist">
-      <button type="button" class="gate-tab is-active" id="gate-tab-login">登录</button>
-      <button type="button" class="gate-tab" id="gate-tab-register">注册</button>
-    </div>
-
-    <label class="gate-label" for="gate-server">服务器地址</label>
-    <div class="gate-server-row">
-      <input class="ws-input" id="gate-server" type="text" spellcheck="false"
-             autocomplete="off" placeholder="https://vibe.内网域名">
-      <button type="button" class="ws-pick" id="btn-gate-save-server" hidden>记住</button>
-    </div>
-    <div class="gate-note" id="gate-server-note"></div>
-
-    <div id="gate-login-form">
-      <label class="gate-label" for="gate-email">邮箱</label>
-      <input class="ws-input" id="gate-email" type="text" spellcheck="false" autocomplete="username">
-      <label class="gate-label" for="gate-password">密码</label>
-      <input class="ws-input" id="gate-password" type="password" autocomplete="current-password">
-      <button type="button" class="btn btn-primary gate-submit" id="btn-gate-login">登录</button>
-    </div>
-
-    <div id="gate-register-form" hidden>
-      <label class="gate-label" for="gate-name">显示名（可选）</label>
-      <input class="ws-input" id="gate-name" type="text" spellcheck="false" autocomplete="off">
-      <label class="gate-label" for="gate-token">邀请码（开放注册时可留空）</label>
-      <input class="ws-input" id="gate-token" type="text" spellcheck="false" autocomplete="off">
-      <label class="gate-label" for="gate-reg-email">邮箱</label>
-      <input class="ws-input" id="gate-reg-email" type="text" spellcheck="false" autocomplete="username">
-      <label class="gate-label" for="gate-reg-password">密码</label>
-      <input class="ws-input" id="gate-reg-password" type="password" autocomplete="new-password">
-      <button type="button" class="btn btn-primary gate-submit" id="btn-gate-register">注册并登录</button>
-    </div>
+    <label class="gate-label" for="gate-email">邮箱</label>
+    <input class="ws-input" id="gate-email" type="text" spellcheck="false" autocomplete="username">
+    <label class="gate-label" for="gate-password">密码</label>
+    <input class="ws-input" id="gate-password" type="password" autocomplete="current-password">
+    <button type="button" class="btn btn-primary gate-submit" id="btn-gate-login">登录</button>
 
     <div class="gate-error" id="gate-error" hidden></div>
     <div class="gate-msg" id="gate-msg"></div>
@@ -1227,6 +2329,6 @@
 
 <div class="toasts" id="toasts"></div>
 
-<script type="module" src="/app.js"></script>
+<script type="module" src="/app.js?v=20261126a"></script>
 </body>
 </html>

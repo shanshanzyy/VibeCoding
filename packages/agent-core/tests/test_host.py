@@ -85,6 +85,18 @@ def _strip_comments(text: str) -> str:
     return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
 
 
+def _fetch_sse_ticket(opener, base: str, token: str) -> str:
+    """M35-H2：事件流不接受 `?token=`，先用请求头换一次性 ticket。"""
+    request = urllib.request.Request(
+        f"{base}/api/events/ticket",
+        data=b"{}",
+        headers={"Content-Type": "application/json", "X-Vibe-Token": token},
+        method="POST",
+    )
+    with opener.open(request, timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))["ticket"]
+
+
 class GuardTests(unittest.TestCase):
     """本机 HTTP 的安全闸门。"""
 
@@ -112,9 +124,50 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(Forbidden):
             self.check(**{"X-Vibe-Token": "wrong"})
 
-    def test_token_via_query_allowed(self) -> None:
-        """SSE 用 EventSource，无法自定义请求头，只能走查询参数。"""
-        self.check(**{"X-Vibe-Token": ""}, query={"token": ["secret-token"]})
+    def test_token_via_query_rejected_by_default(self) -> None:
+        """M35-H2：令牌只认请求头，查询参数默认拒绝，并提示改用 header。"""
+        with self.assertRaises(Forbidden) as ctx:
+            self.check(**{"X-Vibe-Token": ""}, query={"token": ["secret-token"]})
+        self.assertIn("X-Vibe-Token", str(ctx.exception))
+
+    def test_token_via_query_allowed_when_compat_switch_on(self) -> None:
+        """兼容开关打开后退回旧行为，仅给暂时改不了客户端的部署留退路。"""
+        guard = HostGuard(port=7777, token="secret-token", allow_query_token=True)
+        guard.check(
+            method="GET",
+            path="/api/state",
+            headers=_headers(**{"X-Vibe-Token": ""}),
+            query={"token": ["secret-token"]},
+        )
+
+    def test_sse_query_token_rejected_by_default(self) -> None:
+        with self.assertRaises(Forbidden):
+            self.check(
+                path="/api/events",
+                **{"X-Vibe-Token": ""},
+                query={"token": ["secret-token"]},
+            )
+
+    def test_sse_ticket_flow_is_one_shot(self) -> None:
+        """EventSource 带不了请求头：先换一次性 ticket，再用 ?ticket= 连接。"""
+        ticket, ttl = self.guard.issue_sse_ticket()
+        self.assertGreater(ttl, 0)
+        self.check(
+            path="/api/events",
+            **{"X-Vibe-Token": ""},
+            query={"ticket": [ticket]},
+        )
+        with self.assertRaises(Forbidden):
+            self.check(
+                path="/api/events",
+                **{"X-Vibe-Token": ""},
+                query={"ticket": [ticket]},
+            )
+
+    def test_ticket_only_valid_for_events(self) -> None:
+        ticket, _ = self.guard.issue_sse_ticket()
+        with self.assertRaises(Forbidden):
+            self.check(path="/api/state", **{"X-Vibe-Token": ""}, query={"ticket": [ticket]})
 
     def test_health_needs_no_token(self) -> None:
         """Electron 主进程在拿到 token 之前要靠它做就绪探测。"""
@@ -452,22 +505,32 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "keep me\n")
         self.assertEqual(session.agent.stats.denials, 1)
 
-    def test_no_ui_connected_denies_instead_of_hanging(self) -> None:
-        """失效安全：没人能按按钮时，绝不能干等 —— 默认拒绝。"""
+    def test_headless_approval_via_pending_snapshot(self) -> None:
+        """没有界面订阅也不能秒拒：API 客户端凭快照里的 approvalId 完成审批。"""
         session = self._session(
             [
                 [("edit_file", {"path": "a.txt", "search": "keep me", "replace": "changed"})],
-                "改不了。",
+                "改好了。",
             ],
             approval_timeout=30,  # 若走超时路径，这个测试会明显变慢
         )
-        # 刻意不订阅总线
-        started = time.time()
+        # 刻意不订阅总线：SSE 只负责推送，不负责送达决定
         session.submit("改一下")
-        self._wait_idle(session, timeout=8)
 
-        self.assertLess(time.time() - started, 5, "应当立即拒绝而不是等超时")
-        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "keep me\n")
+        deadline = time.time() + 5
+        pending = None
+        while time.time() < deadline:
+            # 与 `GET /api/state` 的 `pendingApproval` 是同一份快照
+            pending = session.pending_approval
+            if pending:
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(pending, "没有订阅者时也必须能发现待审批")
+        self.assertEqual(session.state, "awaiting_approval")
+
+        self.assertTrue(session.resolve_approval(pending["approvalId"], "approve"))
+        self._wait_idle(session)
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "changed\n")
 
     def test_resolve_unknown_approval_returns_false(self) -> None:
         session = self._session(["完成。"])
@@ -646,6 +709,39 @@ class HttpTests(unittest.TestCase):
         names = [tool["name"] for tool in data["tools"]]
         self.assertEqual(CORE_TOOLS - set(names), set())
 
+    def test_state_rejects_query_token(self) -> None:
+        """M35-H2：令牌不再接受查询参数，错误信息要指向请求头。"""
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get(f"/api/state?token={self.token}")
+        self.assertEqual(ctx.exception.code, 403)
+        body = ctx.exception.read().decode("utf-8")
+        self.assertIn("X-Vibe-Token", body)
+
+    def test_events_rejects_query_token(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get(f"/api/events?token={self.token}")
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_events_ticket_endpoint_issues_ticket(self) -> None:
+        request = urllib.request.Request(
+            f"{self.base}/api/events/ticket",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-Vibe-Token": self.token},
+            method="POST",
+        )
+        with self._opener.open(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(data["ticket"])
+        self.assertEqual(data["ttl"], 30.0)
+
+    def test_events_ticket_endpoint_requires_header(self) -> None:
+        request = urllib.request.Request(
+            f"{self.base}/api/events/ticket", data=b"{}", method="POST"
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._opener.open(request, timeout=10)
+        self.assertEqual(ctx.exception.code, 403)
+
     def test_lowercase_headers_accepted_over_http(self) -> None:
         """Electron 的窗口用 Node 的 fetch 同款栈，头名是小写的。"""
         request = urllib.request.Request(self.base + "/api/state")
@@ -699,6 +795,51 @@ class HttpTests(unittest.TestCase):
             css = response.read().decode("utf-8")
         self.assertIn(".btn-pause {", css)
 
+    def test_input_drop_upload_contract(self) -> None:
+        """拖拽文件到输入区：复用既有附件通道，不新开上传入口。
+
+        锁三处：① 占位文案提示可拖入；② 前端只接管带 `Files` 的拖拽并交给
+        既有 `uploadAttachFile`（图片仍走多模态校验）；③ 输入区有释放高亮样式。
+        """
+        with self.get("/", token=self.token) as response:
+            body = response.read().decode("utf-8")
+        self.assertIn("可直接拖入文件", body)
+        # 图片必须能随话术发给模型：设置面板要有视觉开关，默认仍是 off
+        self.assertIn('id="set-vision"', body)
+        with self.get("/app.js", token=self.token) as response:
+            js = response.read().decode("utf-8")
+        self.assertIn("composer.addEventListener('drop'", js)
+        self.assertIn("includes('Files')", js)
+        self.assertIn("if (isImageFile(file))", js)
+        self.assertIn("files.forEach((f) => { uploadAttachFile(f); });", js)
+        self.assertIn("body.visionMode = $('set-vision').value", js)
+        with self.get("/styles.css", token=self.token) as response:
+            css = response.read().decode("utf-8")
+        self.assertIn(".composer-box.is-dropping", css)
+
+    def test_discussion_speed_and_outcome_contract(self) -> None:
+        """M36：讨论提速与裁决结论的界面契约。
+
+        锁四处：① 轮次默认 2 且不新增「时长」输入；② 运行中显示轮次 + 已用时；
+        ③ 结论区有状态徽标（共识 / 多数 / 裁决 / 未决）；④ 终止时停掉计时器。
+        """
+        with self.get("/", token=self.token) as response:
+            body = response.read().decode("utf-8")
+        self.assertIn('id="disc-rounds"', body)
+        self.assertIn('min="1" max="3" value="2"', body)
+        self.assertIn('id="disc-live-rounds"', body)
+        self.assertIn('id="disc-final"', body)
+        self.assertNotIn('id="disc-timeout"', body)
+        with self.get("/app.js", token=self.token) as response:
+            js = response.read().decode("utf-8")
+        self.assertIn("function discClockText(data)", js)
+        self.assertIn("function discOutcomeLabel(data)", js)
+        self.assertIn("'disc-outcome-chip'", js)
+        self.assertIn("stopDiscTicker();", js)
+        with self.get("/styles.css", token=self.token) as response:
+            css = response.read().decode("utf-8")
+        self.assertIn(".disc-outcome-chip", css)
+
     def test_terminal_resize_reflow_contract(self) -> None:
         """终端实测二：放大再缩小后内容显示不全。
 
@@ -746,6 +887,37 @@ class HttpTests(unittest.TestCase):
             css = response.read().decode("utf-8")
         self.assertIn(".term-tab {", css)
         self.assertIn(".term-interactive[hidden] { display: none; }", css)
+
+    def test_discussion_auto_plan_ui_contract(self) -> None:
+        """角色自动识别（M35-A）：界面缺一处就会退回「只能手选档案」。
+
+        ① 默认「按议题自动识别」，手动选人仍可切回；
+        ② 识别结果先预览（勾选 / 改名 / 主持人下拉），确认后才开跑；
+        ③ 请求走 `POST /api/discussions/plan`，启动时携带 plan。
+        """
+        with self.get("/index.html", token=self.token) as response:
+            html = response.read().decode("utf-8")
+        self.assertIn('id="disc-mode"', html)
+        self.assertIn('<option value="auto" selected>', html)
+        self.assertIn('id="disc-plan-box"', html)
+        self.assertIn('id="disc-plan-list"', html)
+        self.assertIn('id="disc-plan-moderator"', html)
+        self.assertIn('id="btn-disc-replan"', html)
+        self.assertIn('id="btn-disc-launch"', html)
+        self.assertIn('id="disc-manual" hidden', html)
+        # 讨论面板入口已迁入设置；缺了它整套界面就不可达。
+        self.assertIn('data-sec="discussions"', html)
+        self.assertIn('data-host="discussions"', html)
+        with self.get("/app.js", token=self.token) as response:
+            js = response.read().decode("utf-8")
+        self.assertIn("/api/discussions/plan", js)
+        self.assertIn("function setDiscMode(mode)", js)
+        self.assertIn("async function launchPlannedDiscussion()", js)
+        self.assertIn("plan: {", js)
+        self.assertIn("requestId: makeRequestId()", js)
+        with self.get("/styles.css", token=self.token) as response:
+            css = response.read().decode("utf-8")
+        self.assertIn(".disc-plan-list {", css)
 
     def test_terminal_follows_remote_workspace_contract(self) -> None:
         """远程工作区里终端跑在远端 —— 三条缺一条就会「文件在远端、终端却在本机」。
@@ -926,8 +1098,12 @@ class HttpTests(unittest.TestCase):
             'id="remote-left"',
             'id="remote-resizer"',
             'id="remote-degraded-toggle"',
+            # 快速连接：一行地址 + 默认收起的高级折叠区
+            'id="rf-quick"',
+            'id="rf-adv-toggle"',
         ):
             self.assertIn(token, body)
+        self.assertIn('id="rf-adv" hidden', body)
         # 静态视图默认不激活：门控关闭时页签根本不存在，也不该抢先占住编辑器区
         self.assertIn('class="editor remote-wrap" id="remote-view"', body)
 
@@ -935,6 +1111,11 @@ class HttpTests(unittest.TestCase):
             js = response.read().decode("utf-8")
         self.assertIn("function openRemotePanel(", js)
         self.assertIn("function closeRemotePanel(", js)
+        # 快速连接解析 / 名称自动生成 / 高级折叠三件事必须同时存在，
+        # 少了任一件，表单就退回「十个输入框逐项填」的旧体验。
+        self.assertIn("function parseRemoteQuick(", js)
+        self.assertIn("function autoRemoteName(", js)
+        self.assertIn("function setRemoteAdv(", js)
         self.assertIn("S.editors.has('remote') && S.activeEditor === 'remote'", js)
         self.assertIn("$('remote-close').addEventListener('click', closeRemotePanel);", js)
         self.assertIn("$('remote-drawer-backdrop').addEventListener('click', closeRemoteDrawer);", js)
@@ -1002,6 +1183,17 @@ class HttpTests(unittest.TestCase):
         self.assertIn('data-mode="solo"', body)
         for element_id in ("chatpane", "editor-stack", "sidebar", "sb-resizer", "chat-resizer"):
             self.assertIn(f'id="{element_id}"', body)
+
+    def test_solo_chat_resizer_follows_pointer(self) -> None:
+        """SOLO 下「对话 | 编辑器」把手必须跟手。
+
+        对话在左（自适应）、编辑器在右（定宽），把手调的是编辑器宽度；
+        编辑器在把手右侧 → 方向系数必须是 -1，往右拖时缩窄编辑器、对话变宽，
+        分隔线才会跟着鼠标右移。曾用 +1，拖拽方向与鼠标相反。
+        """
+        with self.get("/app.js", token=self.token) as response:
+            js = response.read().decode("utf-8")
+        self.assertIn("? { id: 'editor-stack', min: 320, max: 1200, dir: -1 }", js)
 
     def test_tree_ref_menu_contract(self) -> None:
         """工作区树右键「加入对话」：三处契约缺一就会静默失效。
@@ -1097,36 +1289,66 @@ class HttpTests(unittest.TestCase):
         self.assertIn("if (!entry || entry.remote || !lspSupported(entry.path))", js)
         self.assertIn("previewBtn.hidden = !!entry.remote ||", js)
 
-    def test_middle_stage_tabs_contract(self) -> None:
-        """中间区三视图：浏览器 / 终端 / 编辑器都能在同一列里显示。
+    def test_history_lists_all_workspaces_contract(self) -> None:
+        """历史会话跨工作区可见，条目标注工作区，跨区恢复前先切换工作区。
 
-        浏览器视图内嵌本机跑起来的界面，地址校验仍走服务端
-        `/api/preview/external`（门控 VIBE_PREVIEW_EXTERNAL）；终端视图复用
-        底部那块终端并展开到全高，不复制第二份终端 DOM。
+        按当前工作区过滤会让「换了工作区就看不到以前对话」——历史属于用户，
+        不属于目录。服务端已支持 `workspace=all`，前端用它并先切区再 resume。
+        """
+        with self.get("/app.js", token=self.token) as response:
+            js = response.read().decode("utf-8")
+        self.assertIn("/api/sessions?workspace=all", js)
+        self.assertIn("function workspaceLabel(path) {", js)
+        self.assertIn("'history-ws'", js)
+        self.assertIn("'/api/workspaces/open', { path: workspace }", js)
+
+        with self.get("/styles.css", token=self.token) as response:
+            css = response.read().decode("utf-8")
+        self.assertIn(".history-meta {", css)
+        self.assertIn(".history-ws {", css)
+
+    def test_middle_stage_tabs_contract(self) -> None:
+        """中间区三视图：浏览器 / 终端 / 编辑器互斥整区切换，切回状态保留。
+
+        三块 DOM 都常驻，切换只改 `data-stage` 的可见性 —— 编辑器文件与滚动、
+        终端缓冲、浏览器地址都不会因为切换被重建。
+        浏览器地址校验仍走服务端 `/api/preview/external`（门控 VIBE_PREVIEW_EXTERNAL）。
         """
         with self.get("/", token=self.token) as response:
             html = response.read().decode("utf-8")
         for chunk in (
             'id="stage-tabs"',
+            'id="stage-tab-add"',
+            'class="stage-tab-close" data-close="terminal"',
             'data-stage="browser"',
             'data-stage="terminal"',
             'data-stage="editor"',
+            'id="editor-row"',
             'id="browser-pane"',
             'id="browser-url"',
             'id="btn-browser-detected"',
+            'id="bottom-panel"',
         ):
             self.assertIn(chunk, html)
 
         with self.get("/app.js", token=self.token) as response:
             js = response.read().decode("utf-8")
         self.assertIn("function switchStage(name) {", js)
+        self.assertIn("$('editor-stack').dataset.stage = next;", js)
+        self.assertIn("function syncStageTabs() {", js)
+        # 页签可增删：＋ 添加视图、× 关闭，编辑器为常驻页签
+        self.assertIn("function openStageMenu(anchor) {", js)
+        self.assertIn("function closeStageTab(id) {", js)
+        self.assertIn("const stageOpen = { editor: true, browser: false, terminal: false, collab: false };", js)
+        self.assertIn("function browserShow() {", js)
+        self.assertIn("switchStage('browser');", js)
         self.assertIn("function browserOpen(raw) {", js)
         self.assertIn("function maybeLocalUrl(text) {", js)
         self.assertIn("api.get('/api/preview/external')", js)
         self.assertIn("api.post('/api/preview/external', { url })", js)
-        # 终端视图 = 底部面板展开 + 页签切到终端，不新建第二份终端 DOM
-        self.assertIn("toggleBottom(true);", js)
-        self.assertIn("switchBottom('terminal');", js)
+        # 终端视图 = 同一份底部面板整区显示，不新建第二份终端 DOM
+        self.assertIn("switchStage(open ? 'terminal' : 'editor')", js)
+        self.assertNotIn("bindColResizer", js)
         # 只认本机回环 + 显式端口，与服务端的校验口径一致
         self.assertIn(r"/http:\/\/(?:localhost|127\.0\.0\.1):\d{1,5}", js)
         # 桌面壳里改用 webview 承载本机应用：X-Frame-Options / frame-ancestors 只
@@ -1138,7 +1360,14 @@ class HttpTests(unittest.TestCase):
         with self.get("/styles.css", token=self.token) as response:
             css = response.read().decode("utf-8")
         self.assertIn(".stage-tabs {", css)
-        self.assertIn('.editor-stack[data-stage="terminal"] .bottom-panel {', css)
+        # 互斥整区切换：点哪个视图就只显示哪个，切回来还是原样
+        self.assertIn('.editor-stack[data-stage="browser"] .browser-pane { display: flex; }', css)
+        self.assertIn('.editor-stack[data-stage="terminal"] .bottom-panel { display: flex; }', css)
+        self.assertIn('.editor-stack[data-stage="browser"] .editor-host', css)
+        self.assertIn('.editor-stack[data-stage="editor"] .browser-pane', css)
+        # 不再有「并排分栏 + 拖宽度」的实现
+        self.assertNotIn("browser-open", css)
+        self.assertNotIn(".browser-resizer {", css)
         self.assertIn("webview.browser-frame {", css)
 
     def test_solo_layout_rules_served(self) -> None:
@@ -1386,8 +1615,9 @@ class HttpTests(unittest.TestCase):
         def reader() -> None:
             # 服务关闭时这条长连接会被切断，抛异常属正常收尾，不必污染测试输出
             try:
+                ticket = _fetch_sse_ticket(self._opener, self.base, self.token)
                 request = urllib.request.Request(
-                    f"{self.base}/api/events?token={self.token}"
+                    f"{self.base}/api/events?ticket={ticket}"
                 )
                 request.add_header("Accept", "text/event-stream")
                 with self._opener.open(request, timeout=15) as response:
@@ -1456,7 +1686,10 @@ class HttpTests(unittest.TestCase):
 
             def reader() -> None:
                 try:
-                    request = urllib.request.Request(f"{base}/api/events?token={token}")
+                    request = urllib.request.Request(
+                        f"{base}/api/events?ticket="
+                        f"{_fetch_sse_ticket(self._opener, base, token)}"
+                    )
                     with self._opener.open(request, timeout=15) as response:
                         event_type = None
                         for raw in response:
@@ -1504,6 +1737,69 @@ class HttpTests(unittest.TestCase):
             deadline = time.time() + 8
             while time.time() < deadline:
                 if host.session.state == "idle":
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "bye\n")
+        finally:
+            host.shutdown()
+
+    def test_approval_without_sse_uses_state_and_http(self) -> None:
+        """全程不打开 `/api/events`：凭 `GET /api/state` 的 `pendingApproval` 审批。
+
+        审批的送达通道是 HTTP；SSE 只是实时推送。没有订阅者时也必须能完成决定。
+        """
+        host = HostServer(
+            Config.load(self.ws),
+            port=0,
+            client=FakeClient(
+                [
+                    [("edit_file", {"path": "a.txt", "search": "hi", "replace": "bye"})],
+                    "改好了。",
+                ]
+            ),
+        )
+        host.start_background()
+        try:
+            base = f"http://127.0.0.1:{host.port}"
+            token = host.guard.token
+
+            request = urllib.request.Request(
+                f"{base}/api/run",
+                data=json.dumps({"text": "改一下"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Vibe-Token": token},
+                method="POST",
+            )
+            with self._opener.open(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+
+            pending = None
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                with self.get(f"{base}/api/state", token=token) as response:
+                    pending = json.loads(response.read().decode("utf-8")).get(
+                        "pendingApproval"
+                    )
+                if pending:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(pending, "没有 SSE 连接时也应能从 /api/state 发现待审批")
+            self.assertEqual(host.ctx.session.bus.subscriber_count, 0)
+
+            decision = urllib.request.Request(
+                f"{base}/api/approval",
+                data=json.dumps(
+                    {"approvalId": pending["approvalId"], "decision": "approve"}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Vibe-Token": token},
+                method="POST",
+            )
+            with self._opener.open(decision, timeout=10) as response:
+                self.assertTrue(json.loads(response.read().decode("utf-8"))["delivered"])
+
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if host.ctx.session.state == "idle":
                     break
                 time.sleep(0.05)
 

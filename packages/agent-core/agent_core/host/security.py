@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hmac
 import secrets
+import threading
+import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 
@@ -30,6 +32,19 @@ _ALLOWED_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]", "::1"}
 
 # 不需要 token 的路径：健康探测是 Electron 主进程在拿到 token 之前要用的
 _TOKEN_FREE_PATHS = frozenset({"/api/health"})
+
+# SSE（EventSource）无法自定义请求头（M35-H2）：事件流只认一次性 ticket，
+# 不再接受 `?token=`。ticket 短命、单次、且绑定 `/api/events` 一条路径。
+_SSE_PATH = "/api/events"
+SSE_TICKET_TTL = 30.0
+_SSE_TICKET_MAX = 64
+
+# 拒绝查询参数时给出的可操作提示（对外统一，不区分「没带」与「带错」）。
+_TOKEN_HINT = (
+    "缺少或错误的访问令牌：请在 X-Vibe-Token 请求头中携带；"
+    "事件流请先 POST /api/events/ticket 换取一次性 ticket，"
+    "再用 /api/events?ticket=… 连接。"
+)
 
 
 def _needs_token(path: str) -> bool:
@@ -68,6 +83,12 @@ class HostGuard:
     # Electron 用 file:// 载入本地页面时 Origin 为 "null"；
     # 默认关掉，只有确实走 file:// 方案时才打开。
     allow_null_origin: bool = False
+    # 兼容开关（M35-H2）：默认**拒绝**查询参数里的 token；显式打开后
+    # 恢复旧行为（任意 /api/* 都接受 `?token=`），只给无法改客户端的部署留退路。
+    allow_query_token: bool = False
+    # 一次性 SSE ticket：ticket -> 过期时间（monotonic）。
+    _sse_tickets: dict[str, float] = field(default_factory=dict, repr=False)
+    _sse_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     # ------------------------------------------------------------------ 校验
     def allowed_origins(self) -> set[str]:
@@ -105,7 +126,7 @@ class HostGuard:
             return  # 预检请求不带 token，来源校验已足够
 
         if _needs_token(path):
-            self._check_token(normalized, query)
+            self._check_token(path, normalized, query)
 
     # ------------------------------------------------------------------ 分项
     def _check_host(self, headers: dict[str, str]) -> None:
@@ -147,21 +168,59 @@ class HostGuard:
         )
 
     def _check_token(
-        self, headers: dict[str, str], query: dict[str, list[str]]
+        self,
+        path: str,
+        headers: dict[str, str],
+        query: dict[str, list[str]],
     ) -> None:
-        """Token 校验。
+        """Token 校验（M35-H2）。
 
-        SSE（EventSource）无法自定义请求头，因此 `/api/events` 允许用查询参数携带
-        token —— 这是 EventSource 的先天限制，不是疏忽。其余接口一律走请求头，
-        避免 token 出现在 URL 里被日志或 Referer 带出去。
+        默认只认 `X-Vibe-Token` 请求头，避免 token 出现在 URL 里被日志或
+        Referer 带出去。例外只有一条：SSE（EventSource 无法自定义请求头）
+        使用 `POST /api/events/ticket` 换来的**一次性 ticket**，且仅对
+        `/api/events` 生效。`allow_query_token=True` 是可关闭的兼容开关，
+        打开后退回旧行为（任意 /api/* 都接受 `?token=`）。
         """
         supplied = headers.get("x-vibe-token") or ""
-        if not supplied:
-            values = query.get("token") or []
-            supplied = values[0] if values else ""
+        if supplied:
+            if hmac.compare_digest(supplied, self.token):
+                return
+            raise Forbidden(HTTPStatus.FORBIDDEN, _TOKEN_HINT)
 
-        if not supplied or not hmac.compare_digest(supplied, self.token):
-            raise Forbidden(HTTPStatus.FORBIDDEN, "缺少或错误的访问令牌")
+        if self.allow_query_token:
+            values = query.get("token") or []
+            if values and hmac.compare_digest(values[0], self.token):
+                return
+
+        if path == _SSE_PATH:
+            tickets = query.get("ticket") or []
+            if tickets and self._consume_sse_ticket(tickets[0]):
+                return
+
+        raise Forbidden(HTTPStatus.FORBIDDEN, _TOKEN_HINT)
+
+    # ------------------------------------------------------------- SSE ticket
+    def issue_sse_ticket(self) -> tuple[str, float]:
+        """签发一个短命、一次性的 SSE ticket（供 EventSource 用）。"""
+        now = time.monotonic()
+        with self._sse_lock:
+            self._sse_tickets = {
+                key: exp for key, exp in self._sse_tickets.items() if exp > now
+            }
+            while len(self._sse_tickets) >= _SSE_TICKET_MAX:
+                self._sse_tickets.pop(next(iter(self._sse_tickets)))
+            ticket = secrets.token_urlsafe(24)
+            self._sse_tickets[ticket] = now + SSE_TICKET_TTL
+        return ticket, SSE_TICKET_TTL
+
+    def _consume_sse_ticket(self, ticket: str) -> bool:
+        """取出即失效；过期同样视为无效。"""
+        if not ticket:
+            return False
+        now = time.monotonic()
+        with self._sse_lock:
+            expiry = self._sse_tickets.pop(ticket, None)
+        return bool(expiry) and expiry > now
 
     # ------------------------------------------------------------------ 展示
     @property

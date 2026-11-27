@@ -83,7 +83,7 @@ def main() -> int:
     def read_events() -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         request = urllib.request.Request(
-            f"{base}/api/events?token={token}",
+            f"{base}/api/events",
             headers={"Accept": "text/event-stream", "X-Vibe-Token": token},
         )
         with opener.open(request, timeout=60) as response:

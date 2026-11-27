@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from ..diagnostics import TIMING
 from ..errors import LLMError
 from .base import (
     ChatResponse,
@@ -474,6 +475,11 @@ class OpenAICompatClient:
 
     # ------------------------------------------------------------------ HTTP
     def _open_stream(self, payload: dict[str, Any], url: str):
+        # 只采样「打开流」的耗时（首字节前）；流式读取本身由调用方消费。
+        with TIMING.measure("model"):
+            return self._open_stream_inner(payload, url)
+
+    def _open_stream_inner(self, payload: dict[str, Any], url: str):
         """发起一次流式请求并返回打开的响应。
 
         单独抽出来是因为 caching 的 auto 探测需要「同一次调用里重发一次」
@@ -517,6 +523,11 @@ class OpenAICompatClient:
         return headers
 
     def _request(self, method: str, path: str, payload: dict | None) -> dict:
+        # 模型请求是排障最关心的一段：一次任务里它通常占掉绝大部分墙钟时间。
+        with TIMING.measure("model"):
+            return self._request_inner(method, path, payload)
+
+    def _request_inner(self, method: str, path: str, payload: dict | None) -> dict:
         url = self._endpoint(path)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload else None
         request = urllib.request.Request(

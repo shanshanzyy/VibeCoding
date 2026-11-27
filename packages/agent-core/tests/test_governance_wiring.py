@@ -17,10 +17,13 @@
 
 from __future__ import annotations
 
+import email.message
+import io
 import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +49,16 @@ class _FakeResponse:
 
     def header(self, name: str) -> str:
         return self.headers.get(name.lower(), "")
+
+
+class _RaisingOpener:
+    """把 urllib 的 HTTPError 原样抛出来的 opener 替身（模拟 304 等非 2xx 响应）。"""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def open(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        raise self.error
 
 
 class _FakeGovernanceClient:
@@ -440,6 +453,46 @@ class DesktopShellContractTests(unittest.TestCase):
         for token in ("quotaError", "remaining.cloudTokens", "未能获取", "配额用尽"):
             with self.subTest(token=token):
                 self.assertIn(token, app_js)
+
+
+class ClientNotModifiedTests(unittest.TestCase):
+    """304 是 If-None-Match 协商的正常结果，绝不能当错误抛。
+
+    一旦当错误抛，`wire()` 会走「治理面暂时不可达」分支：策略本可沿用缓存，
+    却每次启动都提示不可达，策略缓存形同虚设。
+    """
+
+    def test_request_returns_304_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CredentialStore(Path(tmp) / "credentials.json")
+            credentials = Credentials(
+                server=SERVER,
+                user_id="u-1",
+                email="a@b.c",
+                device_id="d-1",
+                access_token="tok",
+                refresh_token="refresh",
+                expires_at=9_999_999_999,
+            )
+            client = gov_client.GovernanceClient(
+                SERVER, store=store, credentials=credentials
+            )
+            headers = email.message.Message()
+            headers["ETag"] = '"policy-1"'
+            client._opener = _RaisingOpener(
+                urllib.error.HTTPError(
+                    f"{SERVER}/api/v1/policy",
+                    304,
+                    "Not Modified",
+                    headers,
+                    io.BytesIO(b""),
+                )
+            )
+            response = client.fetch_policy(etag='"policy-1"')
+
+        self.assertEqual(response.status, 304)
+        self.assertEqual(response.body, {})
+        self.assertEqual(response.header("etag"), '"policy-1"')
 
 
 if __name__ == "__main__":

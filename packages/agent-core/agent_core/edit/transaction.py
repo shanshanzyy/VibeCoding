@@ -94,10 +94,14 @@ class EditTransaction:
         *,
         paths: PathGuard,
         snapshot: Callable[[Path, str], None] | None = None,
+        max_files: int = MAX_EDIT_FILES,
     ) -> None:
         self.paths = paths
         # snapshot(abs_path, rel)：落盘前收检查点。None = 未挂载（跳过快照）。
         self._snapshot = snapshot
+        # 单次事务的文件数上限。默认沿用 MAX_EDIT_FILES；批量替换等
+        # 用户本人动作可按自身契约放宽（仍由调用方先做上限校验）。
+        self._max_files = max(1, int(max_files))
         self.plans: list[PatchPlan] = []
 
     # ---------------------------------------------------------------- 阶段一
@@ -116,9 +120,9 @@ class EditTransaction:
             )
 
     def _add(self, plan: PatchPlan) -> PatchPlan:
-        if len(self.plans) >= MAX_EDIT_FILES:
+        if len(self.plans) >= self._max_files:
             raise PatchError(
-                f"一次事务最多改动 {MAX_EDIT_FILES} 个文件，"
+                f"一次事务最多改动 {self._max_files} 个文件，"
                 f"请拆成多次提交（当前已登记 {len(self.plans)} 个）"
             )
         self.plans.append(plan)

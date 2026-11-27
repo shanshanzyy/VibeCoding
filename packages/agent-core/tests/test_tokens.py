@@ -166,6 +166,44 @@ class BudgetUnitTests(unittest.TestCase):
         self.assertEqual(agent.stats.trimmed, 0)
 
 
+class WindowDerivedBudgetTests(unittest.TestCase):
+    """B1：只配窗口时预算 = 窗口 × 比例；显式预算永远优先。"""
+
+    def _agent(self, **overrides) -> Agent:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        workspace = Path(tmp.name).resolve()
+        config = replace(Config.load(workspace), audit_enabled=False, **overrides)
+        return Agent(config, client=FakeClient([]))
+
+    def test_window_times_ratio(self) -> None:
+        agent = self._agent(context_window_tokens=100_000, context_budget_ratio=0.5)
+        self.assertEqual(agent._token_budget(), 50_000)
+        stats = agent.context_stats()
+        self.assertEqual(stats["budgetSource"], "window")
+        self.assertEqual(stats["windowTokens"], 100_000)
+
+    def test_explicit_budget_wins_over_window(self) -> None:
+        agent = self._agent(
+            context_window_tokens=100_000,
+            context_budget_ratio=0.5,
+            context_budget_tokens=12_345,
+        )
+        self.assertEqual(agent._token_budget(), 12_345)
+        self.assertEqual(agent.context_stats()["budgetSource"], "explicit")
+
+    def test_ratio_is_clamped(self) -> None:
+        high = self._agent(context_window_tokens=1000, context_budget_ratio=5.0)
+        low = self._agent(context_window_tokens=1000, context_budget_ratio=-1.0)
+        self.assertEqual(high._token_budget(), 950, "比例上限夹到 0.95")
+        self.assertEqual(low._token_budget(), 100, "比例下限夹到 0.1")
+
+    def test_no_window_keeps_char_semantics(self) -> None:
+        agent = self._agent()
+        self.assertEqual(agent._token_budget(), 0)
+        self.assertEqual(agent.context_stats()["budgetSource"], "chars")
+
+
 class ContextBudgetDefaultTests(unittest.TestCase):
     """上下文字符预算（VIBE_MAX_CONTEXT_CHARS）：默认值与覆盖两条路。
 

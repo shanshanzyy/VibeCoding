@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -77,6 +78,8 @@ class DiscussionBus:
     def __init__(self, max_events: int = MAX_EVENTS) -> None:
         self._events: deque[BusEvent] = deque(maxlen=max(1, int(max_events)))
         self._seq = 0
+        # M31-C：首轮并行时会有多个发言线程同时 publish，序号必须串行分配。
+        self._lock = threading.Lock()
 
     @property
     def last_seq(self) -> int:
@@ -93,24 +96,27 @@ class DiscussionBus:
     ) -> BusEvent:
         if kind not in EVENT_KINDS:
             raise ValueError(f"未知的讨论事件类型：{kind}")
-        self._seq += 1
-        event = BusEvent(
-            seq=self._seq,
-            kind=kind,
-            agent=str(agent),
-            turn_id=str(turn_id),
-            round=int(round_no),
-            data=dict(data),
-        )
-        self._events.append(event)
+        with self._lock:
+            self._seq += 1
+            event = BusEvent(
+                seq=self._seq,
+                kind=kind,
+                agent=str(agent),
+                turn_id=str(turn_id),
+                round=int(round_no),
+                data=dict(data),
+            )
+            self._events.append(event)
         return event
 
     def since(self, seq: int) -> list[BusEvent]:
         """返回 `seq` 之后的事件。缓冲区已丢弃的更早事件不会再出现。"""
-        return [event for event in self._events if event.seq > seq]
+        with self._lock:
+            return [event for event in self._events if event.seq > seq]
 
     def cursor(self, owner: str = "") -> WatchCursor:
         return WatchCursor(self, owner)
 
     def events(self) -> list[BusEvent]:
-        return list(self._events)
+        with self._lock:
+            return list(self._events)

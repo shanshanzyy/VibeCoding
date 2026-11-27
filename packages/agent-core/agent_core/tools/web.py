@@ -75,6 +75,13 @@ _MAX_QUERY_CHARS = 400
 
 _UA = "vibe-agent-core/0.1"
 
+# Bing 网页版免密钥检索（演示/轻量场景）：抓 HTML 结果页，无需 API Key。
+_BING_ENDPOINT = "https://www.bing.com/search"
+_BING_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
 
 # --------------------------------------------------------------------------- 校验
 def _split_hosts(raw: str) -> list[str]:
@@ -425,6 +432,60 @@ def _searxng_results(endpoint: str, query: str, max_results: int, timeout: int) 
     return [item for item in results if isinstance(item, dict)][:max_results]
 
 
+def _bing_results(endpoint: str, query: str, max_results: int, timeout: int) -> list[dict]:
+    """免密钥 Bing 检索：抓取 HTML 结果页并解析 ``li.b_algo``。
+
+    仅用于轻量/演示场景，页面结构变化可能导致解析为空 —— 此时明确报错，
+    不返回假结果。``endpoint`` 可指向自建镜像（VIBE_WEB_SEARCH_URL）。
+    """
+    endpoint = endpoint or _BING_ENDPOINT
+    separator = "&" if "?" in endpoint else "?"
+    params = urllib.parse.urlencode(
+        {"q": query, "setlang": "zh-CN", "count": max(10, max_results)}
+    )
+    url = f"{endpoint}{separator}{params}"
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": _BING_UA, "Accept-Language": "zh-CN,zh;q=0.9"},
+        method="GET",
+    )
+    try:
+        # Bing 会 302 到区域站点，这里必须跟随重定向（与 _build_opener 的禁止跳转不同）
+        with urllib.request.build_opener().open(request, timeout=timeout) as resp:
+            raw = resp.read(3_000_000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raise ToolError(f"Bing 返回 HTTP {exc.code}（{endpoint}）") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise ToolError(f"Bing 不可达（可能无外网）: {reason}") from exc
+
+    def plain(fragment: str) -> str:
+        return html.unescape(re.sub(r"<[^>]+>", "", fragment)).strip()
+
+    results: list[dict] = []
+    seen: set[str] = set()
+    for block in re.split(r'<li class="b_algo"', raw)[1:]:
+        matched = re.search(
+            r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not matched:
+            continue
+        link = html.unescape(matched.group(1))
+        title = plain(matched.group(2))
+        if not title or not link.startswith("http") or link in seen:
+            continue
+        snippet = ""
+        snippet_match = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+        if snippet_match:
+            snippet = plain(snippet_match.group(1))
+        seen.add(link)
+        results.append({"title": title, "url": link, "content": snippet})
+        if len(results) >= max_results:
+            break
+    if not results:
+        raise ToolError("Bing 结果页未解析出条目（页面结构可能变化），请重试或改用 searxng。")
+    return results
+
+
 def _gateway_results(
     ctx: ToolContext, query: str, max_results: int
 ) -> list[dict]:
@@ -461,7 +522,10 @@ def _gateway_results(
 def _search_preview(ctx: ToolContext, args: dict) -> ToolPreview:
     query = str(args.get("query") or "")
     provider = ctx.config.web_search_provider
-    endpoint = ctx.config.web_search_endpoint or "（未配置）"
+    if provider == "bing":
+        endpoint = ctx.config.web_search_url or f"{_BING_ENDPOINT}（免密钥）"
+    else:
+        endpoint = ctx.config.web_search_endpoint or "（未配置）"
     body = (
         f"将外发搜索查询词（provider={provider}）\n"
         f"端点: {endpoint}\n"
@@ -495,6 +559,10 @@ def _web_search(ctx: ToolContext, args: dict) -> ToolResult:
     try:
         if provider == "searxng":
             results = _searxng_results(
+                config.web_search_url, query, max_results, config.web_timeout
+            )
+        elif provider == "bing":
+            results = _bing_results(
                 config.web_search_url, query, max_results, config.web_timeout
             )
         else:
@@ -548,6 +616,32 @@ def _web_search(ctx: ToolContext, args: dict) -> ToolResult:
 
 
 # --------------------------------------------------------------------------- web_fetch
+def fetch_text(config: Any, url: str, *, max_chars: int = 8_000) -> tuple[str, str, int]:
+    """供上下文引用复用的只读抓取（M35-E2）。
+
+    与 `_web_fetch` **共用同一套六步防护**（私网/环回拒绝、域名白/黑名单、
+    手动重定向、超时、字节上限、非 2xx 拒绝），不新增任何外联通道。
+    返回 ``(label, 正文, 原始字节数)``；失败抛 `ToolError`（由调用方降级）。
+    """
+    status, host, path, body, _addresses, content_type = _fetch(
+        url,
+        timeout=config.web_timeout,
+        max_bytes=config.web_max_bytes,
+        allow_private=config.web_fetch_allow_private,
+        deny=_split_hosts(config.web_deny_hosts),
+        allow=_split_hosts(config.web_allow_hosts),
+    )
+    if status >= 400:
+        raise ToolError(f"HTTP {status}：{url}")
+    raw = _decode_body(content_type, body)
+    main_type = content_type.split(";", 1)[0].strip().lower()
+    title, text, _truncated = _to_text(main_type, raw, max_chars)
+    label = f"{host}{path or '/'}"
+    if title:
+        label = f"{title} — {label}"
+    return label, text, len(body)
+
+
 def _fetch_preview(ctx: ToolContext, args: dict) -> ToolPreview:
     url = str(args.get("url") or "")
     parts = urllib.parse.urlsplit(url)

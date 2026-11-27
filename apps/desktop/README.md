@@ -322,7 +322,8 @@ python -m agent_core -w <目录> --check
 
 - ✅ 已有 Windows 安装包（`--installer`，electron-builder + NSIS），见下面「Windows 安装包」；
   分发包仍是「一个可双击的目录」，见「分发与冒烟」
-- ❌ 没有代码签名与自动更新 —— 升级靠重装新版本安装包
+- ✅ 有自动更新链路（签名清单 + 本地校验 + 提示 + 交给壳安装），但**没有代码签名**，
+  且安装必须由用户点「安装」确认，没有静默后台升级，见 `docs/UPDATE.md`
 - ❌ 没有多窗口 / 多工作区同时打开
 - ❌ 没有托盘、没有系统通知
 
@@ -388,8 +389,8 @@ resources/app/...                  # main.js / backend.js / preload.js / smoke.j
   已装的 `node_modules/electron/dist`，因此**不会重复下载 Electron**。
 - **用户数据不在安装目录**：配置在 `%APPDATA%\vibe-agent-desktop\config.json`，
   内核数据在 `~/.vibe/`。装到 `Program Files` 也不会因只读而失败。
-- **不做的事**：没有代码签名（同事首次运行会看到 SmartScreen 提示，选「仍要运行」即可）、
-  没有自动更新（升级重装新版本安装包）。这两项留给后续按需引入。
+- **不做的事**：没有代码签名（同事首次运行会看到 SmartScreen 提示，选「仍要运行」即可）；
+  没有静默后台升级 —— 更新链路是「检查 → 下载 → 用户点安装」，见 `docs/UPDATE.md`。
 - 应用图标目前用 Electron 默认图标（仓库里没有 `.ico` 资源）；要换图标就放一张
   256×256 的 `resources/icon.ico` 并在 `build.win.icon` 里指过去。
 

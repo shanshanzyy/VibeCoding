@@ -81,6 +81,10 @@ from .fs import _FILE_FOOTER, _FILE_HEADER
 
 # 远端工具读入上下文的上限。与本地扫描上限同源，避免两处阈值漂移。
 _MAX_REMOTE_BYTES = MAX_SCAN_BYTES
+# 远端命令单条流的输出上限。与本地 `tools/shell.py::_MAX_CAPTURE` 同口径
+# （20000 字符）：远端 run_command 与本地必须给出同样的「输出有多长」，
+# 否则「同一条命令跑出不同长度」会被误读成远端行为异常。
+_MAX_REMOTE_CAPTURE = 20_000
 
 
 # --------------------------------------------------------------------------- #
@@ -1786,6 +1790,129 @@ def _arm_preview_write(ctx: ToolContext, args: dict, hit: RouteHit) -> ToolPrevi
     )
 
 
+# --------------------------------------------------------------------------- 执行
+def _arm_assess_run_command(
+    ctx: ToolContext, args: dict, hit: RouteHit
+) -> tuple[Risk, str]:
+    """标准 `run_command` 命中远端工作区时的风险评估（M35-A2）。
+
+    与远端专用工具的差别是**恒为 REVIEW**：远端执行没有「只读子命令免审批」
+    这一档 —— 同一条 `git status` 在远端可能是生产机上的 `git status`，
+    且远端环境不受本机沙箱的其余约束（父目录、凭据、并发任务都由人负责）。
+    免审批只留给本机，这是刻意的产品决策，不是遗漏。
+    """
+    if not ctx.config.allow_shell:
+        return Risk.DENY, "当前会话已关闭命令执行权限（allow_shell=false）"
+    conn = _store(ctx).get(hit.connection)
+    if conn is None:
+        return Risk.DENY, (
+            f"未找到名为 {hit.connection!r} 的远程连接（工作区根可能已失效，请重新加入）。"
+        )
+    if not conn.allow_shell:
+        return Risk.DENY, f"连接 {conn.name} 未开启命令执行权限（allow_shell=off）"
+
+    analysis = ctx.commands.analyze(args.get("command") or "")
+    if analysis.risk is Risk.DENY:
+        # 与本地同一条纪律：DENY 会在闸门 1 被拦下，处理器根本不会执行，
+        # 所以审计必须就地记，否则永远不会产生。
+        ctx.audit.record(
+            "sandbox.deny_command",
+            tool="run_command",
+            connection=conn.name,
+            executable=analysis.executable or "unknown",
+            risk=analysis.risk.value,
+            reason=analysis.reason[:300],
+        )
+        return Risk.DENY, analysis.reason
+
+    outside = _outside_remote_paths(analysis.argv, conn)
+    if outside:
+        return (
+            Risk.REVIEW,
+            f"远端命令引用了远端工作区外的路径: {', '.join(outside[:3])}"
+            "（在远端设备上执行，恒需审批）",
+        )
+    return Risk.REVIEW, f"在远端设备 {conn.name} 上执行命令（远端执行恒需审批）"
+
+
+def _arm_run_command(ctx: ToolContext, args: dict, hit: RouteHit) -> ToolResult:
+    """标准 `run_command` 的远端臂：与本地同形状，但落点在远端。"""
+    conn = _store(ctx).get(hit.connection)
+    if conn is None:
+        raise ToolError(
+            f"未找到名为 {hit.connection!r} 的远程连接（工作区根可能已失效，请重新加入）。"
+        )
+    _require_shell(ctx, conn)
+
+    command = args["command"]
+    # 处理器里再走一遍 ensure_allowed：审批与执行必须看同一份分析，
+    # 也防「批准后参数被改写」这一路径（与本地 run_command 一致）。
+    analysis = ctx.commands.ensure_allowed(command)
+    timeout = int(args.get("timeout") or ctx.config.command_timeout)
+    timeout = max(1, min(timeout, 600))
+
+    workspace = open_workspace(
+        conn,
+        allow_sensitive=ctx.paths.allow_sensitive,
+        denied_patterns=tuple(ctx.paths.denied_patterns),
+    )
+    started = time.monotonic()
+    try:
+        result = workspace.exec(
+            analysis.argv, timeout=timeout, max_bytes=_MAX_REMOTE_CAPTURE
+        )
+    except RemoteError as exc:
+        if exc.timed_out:
+            ctx.audit.record(
+                "remote.exec",
+                command=command,
+                executable=analysis.executable,
+                exit_code=-1,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                output_chars=0,
+            )
+            raise ToolError(
+                f"远端命令执行超过 {timeout} 秒被终止：{command}\n"
+                "  建议：把长任务拆小，或对该次调用显式提高 timeout（上限 600 秒）。"
+            ) from None
+        raise ToolError(f"远端命令执行失败（{conn.name}）：{exc}") from None
+
+    stdout = result.stdout
+    stderr = result.stderr
+    ctx.audit.record(
+        "remote.exec",
+        command=command,
+        executable=analysis.executable,
+        exit_code=result.returncode,
+        elapsed_ms=int(result.duration * 1000),
+        output_chars=len(stdout) + len(stderr),
+    )
+
+    parts = [f"[run_command] {command}（远端 {conn.name}）",
+             f"退出码: {result.returncode}"]
+    if stdout.strip():
+        parts.append(wrap_untrusted("stdout", stdout.rstrip()))
+    if stderr.strip():
+        parts.append(wrap_untrusted("stderr", stderr.rstrip()))
+    if not stdout.strip() and not stderr.strip():
+        parts.append("（命令没有产生任何输出）")
+    if result.returncode != 0:
+        parts.append(
+            f"（远端命令以非零退出码 {result.returncode} 结束。请先读懂报错再改代码，"
+            "不要盲目重试同一条命令。）"
+        )
+    return ToolResult(
+        ok=result.returncode == 0,
+        content="\n".join(parts),
+        meta={
+            "exit_code": result.returncode,
+            "executable": analysis.executable,
+            "connection": conn.name,
+            "remote": True,
+        },
+    )
+
+
 ROUTE_ARMS: dict[str, RouteArm] = {
     "read_file": RouteArm(handler=_arm_read_file, assessor=_arm_assess_read),
     "list_dir": RouteArm(handler=_arm_list_dir, assessor=_arm_assess_list),
@@ -1803,7 +1930,16 @@ ROUTE_ARMS: dict[str, RouteArm] = {
     ),
 }
 
+# 无路径工具的路由臂（M35-A2）。只登记在「当前工作区就是远端」时才会被选中。
+COMMAND_ARMS: dict[str, RouteArm] = {
+    "run_command": RouteArm(
+        handler=_arm_run_command,
+        assessor=_arm_assess_run_command,
+    ),
+}
+
 __all__ = [
+    "COMMAND_ARMS",
     "REMOTE_CONNECTIONS_SPEC",
     "REMOTE_EDIT_SPEC",
     "REMOTE_GREP_SPEC",

@@ -338,8 +338,55 @@ class _SearxngHandler(BaseHTTPRequestHandler):
         pass  # 静音测试日志
 
 
+class _BingHandler(BaseHTTPRequestHandler):
+    payload: bytes = b"<html><body></body></html>"
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.end_headers()
+        self.wfile.write(self.payload)
+
+    def log_message(self, *args: object) -> None:  # noqa: ARG002
+        pass  # 静音测试日志
+
+
 class SearchProviderTests(_WebCase):
     PATCH_NET = False
+
+    def test_bing_provider_parses_html_results(self) -> None:
+        _BingHandler.payload = (
+            '<html><body>'
+            '<li class="b_algo"><h2><a href="http://a.example/1">T1</a></h2><p>S1</p></li>'
+            '<li class="b_algo"><h2><a href="http://b.example/2">T2 &amp; more</a></h2>'
+            '<div class="b_caption"><p>S2</p></div></li>'
+            "</body></html>"
+        ).encode("utf-8")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _BingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}/search"
+        ctx = self.ctx(web_search_provider="bing", web_search_url=endpoint)
+        result = web_mod._web_search(ctx, {"query": "办公自动化"})
+        self.assertTrue(result.ok)
+        self.assertIn("T1", result.content)
+        self.assertIn("http://a.example/1", result.content)
+        self.assertIn("T2 & more", result.content)
+        self.assertEqual(result.meta["provider"], "bing")
+
+    def test_bing_unparsable_page_reports_error(self) -> None:
+        _BingHandler.payload = b"<html><body>no results here</body></html>"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _BingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}/search"
+        ctx = self.ctx(web_search_provider="bing", web_search_url=endpoint)
+        with self.assertRaises(ToolError) as caught:
+            web_mod._web_search(ctx, {"query": "x"})
+        self.assertIn("未解析出条目", str(caught.exception))
 
     def test_searxng_provider_parses_json_results(self) -> None:
         payload = json.dumps(
@@ -463,7 +510,7 @@ class ConfigDerivationTests(unittest.TestCase):
     def test_invalid_provider_env_raises_before_start(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        with mock.patch.dict("os.environ", {"VIBE_WEB_SEARCH": "bing"}):
+        with mock.patch.dict("os.environ", {"VIBE_WEB_SEARCH": "nonexistent"}):
             with self.assertRaises(Exception):
                 Config.load(Path(tmp.name))
 

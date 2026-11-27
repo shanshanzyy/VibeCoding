@@ -184,6 +184,35 @@ class EnabledTests(_Harness):
         self.assertFalse(sess.job_delete(jid))
         self.assertEqual(sess.job_list(), [])
 
+    def test_result_backfills_last_state(self) -> None:
+        """投出只是 `triggered`；任务终态必须回填，否则界面看不出成败。"""
+        sess = self._open_sched()
+        jid = sess.job_create("回填测试", "@every 1h", "跑完回填")["jobId"]
+        tid = sess.job_run_now(jid)
+        self.assertEqual(self._wait_task(sess, tid)["state"], "succeeded")
+
+        # 终态回调与 task_status 之间存在极短竞态，轮询等回填落定。
+        deadline = time.time() + 3
+        while time.time() < deadline and sess.job_list()[0]["lastState"] != "succeeded":
+            time.sleep(0.02)
+        job = sess.job_list()[0]
+        self.assertEqual(job["lastState"], "succeeded")
+        self.assertEqual(job["lastTaskId"], tid)
+
+        # 未知任务 / 任务删除后的迟到回调，都不能改到现有 job 上。
+        self.assertFalse(sess.scheduler.record_result("no-such-task", "failed"))
+        self.assertEqual(sess.job_list()[0]["lastState"], "succeeded")
+        self.assertTrue(sess.job_delete(jid))
+        self.assertFalse(sess.scheduler.record_result(tid, "failed"))
+
+    def test_result_backfill_ignores_non_terminal(self) -> None:
+        """running/queued 不回填，避免「上次 running」这种中间态卡在界面上。"""
+        sess = self._open_sched()
+        jid = sess.job_create("中间态", "@every 1h", "x")["jobId"]
+        tid = sess.job_run_now(jid)
+        self.assertFalse(sess.scheduler.record_result(tid, "running"))
+        self.assertEqual(self._wait_task(sess, tid)["state"], "succeeded")
+
     def test_audit_metadata_only(self) -> None:
         sess = self._open_sched()
         sess.job_create("秘密名", "@every 1h", "秘密-SECRET-正文")

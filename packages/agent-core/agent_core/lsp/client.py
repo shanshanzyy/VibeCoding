@@ -80,6 +80,9 @@ class LspClient:
         # 只是错，而且看上去完全正常。
         self._diag_epoch: dict[str, int] = {}
         self._synced_epoch: dict[str, int] = {}
+        # `initialize` 返回的服务器能力。M25：全仓符号与跳实现/类型要先看
+        # 服务器有没有声明对应 provider，没声明就不发注定失败的请求。
+        self.capabilities: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ 生命周期
     @property
@@ -136,10 +139,69 @@ class LspClient:
                     "synchronization": {"dynamicRegistration": False},
                     "publishDiagnostics": {"relatedInformation": False},
                     "definition": {"linkSupport": False},
+                    # M25：跳实现 / 跳类型定义。`linkSupport` 表示愿意接收
+                    # `LocationLink`（带 originSelectionRange），归一化层两种都认。
+                    "implementation": {"linkSupport": True},
+                    "typeDefinition": {"linkSupport": True},
+                    "references": {"dynamicRegistration": False},
+                    # M26：阅读辅助三项。只声明「愿意接收」的格式，是否真发请求
+                    # 由服务器 `initialize` 返回的能力决定（见 manager._hover 等）。
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "signatureHelp": {
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "parameterInformation": {"labelOffsetSupport": False},
+                        }
+                    },
+                    "documentHighlight": {"dynamicRegistration": False},
+                    # M28：符号补全。`snippetSupport: false` 明确告诉服务器不要发
+                    # snippet；万一对方仍发，归一化层会摘要化为纯文本。
+                    "completion": {
+                        "completionItem": {
+                            "snippetSupport": False,
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "insertReplaceSupport": True,
+                            "deprecatedSupport": True,
+                            "resolveSupport": {
+                                "properties": ["documentation", "detail"]
+                            },
+                        },
+                        "completionItemKind": {"valueSet": list(range(1, 26))},
+                        "contextSupport": True,
+                    },
                     "rename": {"prepareSupport": False},
-                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": False},
+                    # M19：此前声明了 documentSymbol 却不发请求，属于「承诺未兑现」。
+                    # 现在真的实现了大纲，同时接受层级与扁平两种形态。
+                    "documentSymbol": {
+                        "hierarchicalDocumentSymbolSupport": True,
+                        "symbolKind": {"valueSet": list(range(1, 27))},
+                    },
+                    "callHierarchy": {"dynamicRegistration": False},
+                    "codeAction": {
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll",
+                                ]
+                            }
+                        },
+                        "isPreferredSupport": True,
+                        "disabledSupport": True,
+                    },
                 },
-                "workspace": {"workspaceFolders": True, "configuration": False},
+                "workspace": {
+                    "workspaceFolders": True,
+                    "configuration": False,
+                    # M25：全仓符号搜索（`workspace/symbol`）。
+                    "symbol": {"dynamicRegistration": False},
+                },
             },
         }
         if init_options:
@@ -155,7 +217,26 @@ class LspClient:
             # 部分服务器（pylsp / 老版 pyright）靠 didChangeConfiguration 拿配置；
             # 不支持的话它只会忽略这条通知，不影响主流程。
             self.notify("workspace/didChangeConfiguration", {"settings": settings})
-        return result if isinstance(result, dict) else {}
+        payload = result if isinstance(result, dict) else {}
+        caps = payload.get("capabilities")
+        with self._lock:
+            self.capabilities = caps if isinstance(caps, dict) else {}
+        return payload
+
+    def supports(self, name: str) -> bool:
+        """服务器是否声明了某个能力。只查布尔字段，不做「值为对象即支持」的猜测。
+
+        `workspaceSymbolProvider` 在顶层；`implementationProvider` /
+        `typeDefinitionProvider` 在 `textDocument` 下。
+        """
+        with self._lock:
+            caps = dict(self.capabilities)
+        if name in caps:
+            return bool(caps.get(name))
+        text_document = caps.get("textDocument")
+        if isinstance(text_document, dict):
+            return bool(text_document.get(name))
+        return False
 
     def stop(self) -> None:
         """尽力优雅收尾：`shutdown` → `exit` → 必要时强杀。幂等。"""
@@ -409,6 +490,46 @@ class LspClient:
                 timeout=deadline,
             )
             return list(self._diags.get(uri) or [])
+
+    # ------------------------------------------------------------------ 代码智能（M19）
+    # 六个薄方法：只调既有 `request()`，不做归一化、不落盘。
+    # 归一化与上限在 manager 层，写盘在 session 层 —— 与诊断/定义/重命名同一分工。
+    def references(
+        self, uri: str, position: dict[str, int], include_declaration: bool = False
+    ) -> Any:
+        return self.request(
+            "textDocument/references",
+            {
+                "textDocument": {"uri": uri},
+                "position": position,
+                "context": {"includeDeclaration": bool(include_declaration)},
+            },
+        )
+
+    def document_symbols(self, uri: str) -> Any:
+        return self.request(
+            "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
+        )
+
+    def prepare_call_hierarchy(self, uri: str, position: dict[str, int]) -> Any:
+        return self.request(
+            "textDocument/prepareCallHierarchy",
+            {"textDocument": {"uri": uri}, "position": position},
+        )
+
+    def incoming_calls(self, item: dict[str, Any]) -> Any:
+        return self.request("callHierarchy/incomingCalls", {"item": item})
+
+    def outgoing_calls(self, item: dict[str, Any]) -> Any:
+        return self.request("callHierarchy/outgoingCalls", {"item": item})
+
+    def code_actions(
+        self, uri: str, range_: dict[str, Any], context: dict[str, Any]
+    ) -> Any:
+        return self.request(
+            "textDocument/codeAction",
+            {"textDocument": {"uri": uri}, "range": range_, "context": context},
+        )
 
 
 __all__ = ["LspClient", "LspError"]

@@ -222,6 +222,7 @@ tool.remote_edit         connection / path / strategy / added / removed / change
 tool.remote_write_file   connection / path / bytes / created
 tool.remote_run_command  connection / executable / exit_code / duration_ms
                          / stdout_bytes / stderr_bytes
+remote.exec              argv_digest / executable / exit / elapsed_ms / output_chars（M35-A5）
 tool.remote_probe        connection / target / os / multiplexed / degraded
 tool.remote_review_changes  connection / exists / …（M11 只读自审）
 remote.connection        connection / action / allow_write / allow_shell / ok / ms（M11）
@@ -235,6 +236,8 @@ sandbox.deny_command     tool=remote_run_command + 拒绝理由
 它们带连接名、远端路径与本机留底绝对路径，属 ADR-006 明令外发之外的机器信息。
 `remote.connection` / `remote.file` / `remote.rollback` 三个事件**只记元数据**，
 **远端文件正文、diff 正文、命令输出一个字符都不出机**。
+`remote.exec` 是唯一上传的远端执行事件：只含命令指纹、可执行名、退出码、耗时与输出长度，
+**不含连接名、命令原文与输出正文**（否则设备清单与命令内容都会随审计外发）。
 
 远端读回的一切文本（文件内容、目录列表、命令输出）都按**不可信内容**包裹
 （`<<<UNTRUSTED_DATA`），与本地读文件同理 —— 远端代码里可能藏着注入指令。
@@ -420,7 +423,7 @@ VIBE_REMOTE=1 VIBE_REMOTE_WORKSPACE='@remote/devbox/项目/smart-writer' \
 | LSP 诊断 | 不注册 `lsp_diagnostics`（诊断服务只覆盖本机锚点） |
 | 索引 watch | 不启动 |
 | 在本机写文件 | 不可能 —— 提示词明确写明「本模式无法在本机写文件」 |
-| 远端 git / 命令 | 走「远程设备」面板的远端会话（§5） |
+| 远端 git / 命令 | 标准 `run_command`、自动验证与测试闭环都切到远端执行（§6.7）；「远程设备」面板的远端会话仍可用 |
 
 清单的唯一真源是 `Session.remote_degraded()`（**本机模式恒为空字典**）；
 端点、提示词、界面三处都从它取值，不会出现「界面说支持、内核说不支持」。
@@ -466,6 +469,43 @@ VIBE_REMOTE=1 VIBE_REMOTE_WORKSPACE='@remote/devbox/项目/smart-writer' \
 `@remote/...` 引用**降级为提示**，绝不回退到本机同名路径；远端只支持 `file` / `folder`
 （符号扫描只在本机索引上做）。远端读失败同样只让这一条引用降级，不阻断整条任务。
 
+### 6.7 标准命令工具自动走远端（M35-A2/A3）
+
+远程工作区模式下，模型用的仍是**本地同名工具**，不需要记一套 `remote_*`：
+
+| 入口 | 落点判定 | 备注 |
+|---|---|---|
+| `run_command` | `RemoteRouter.command_hit()`：有默认远端根 → 远端；否则本机 | 远端恒 `REVIEW`，只读子命令也不免审批 |
+| 自动验证（verify） | `agent_core.execution.run_capture()` | 与本地同一条命令、同一份输出裁剪 |
+| 测试闭环（test_loop） | 同上 | 超时 → `ExecTimeout`，与本地同一出口 |
+| 协作落盘后的验证 | 同上（`host/session.py::_apply_verify`） | 远端工作区不另写一套验证 |
+
+exec 协议（A1）：
+
+- **只收 argv 数组**，不收命令行字符串 —— 管道、重定向、`$()` 没有被解释的机会；
+- `cwd` 必须是**相对工作区根**的目录，且要过 jail（含软链 `realpath` 复核）；
+- `timeout` 本地兜底，远端有 coreutils `timeout` 时再包一层 `timeout -k 5 <N>s`，
+  使超时能连带终止远端进程树；没有 `timeout` 时如实降级（§7）；
+- `max_bytes` 与本地 `_MAX_CAPTURE` 同口径（按字符截断，不砍半个多字节字符）。
+
+连接失效时**报错而不是回退本机**：把命令打到错机器上的代价，远高于一次明确的失败。
+审计记 `remote.exec`（只上传指纹与计数，见 §4.5）。
+
+### 6.8 协作成果的应用 / 回滚（M35-A4）
+
+协作项目的创建与调度仍在本地锚点；远端工作区只改变**交付物落在哪里**：
+
+| 动作 | 远端落点 |
+|---|---|
+| 应用预览 | 按远端真实状态算「新增 / 相同 / 冲突」：`test -e`、`test -L`、`sha256` |
+| 应用 | 先读回远端原内容写进本机留底，再原子写入远端（同目录临时文件 + `mv`） |
+| 回滚 | 先复核远端文件仍是应用后的内容，被改过就拒绝，避免覆盖用户后续修改 |
+
+- **记录、留底、审计恒在本机** `.vibe/collaborations/`：远端失联也能查到应用历史与回滚依据；
+- 记录里的路径写成 `@remote/<连接>/<相对路径>`，目录逃逸、写入 `.vibe` 在目标层直接拒绝；
+- 远端模式不传本机 `check_write`（记录路径本来就解析不到本机工作区），改由远端 jail 兜住；
+- 协作**执行**（调度子智能体产出成果）仍限本地工作区；远端模式只开放已验收成果的应用 / 回滚。
+
 ---
 
 ## 7. 能力降级
@@ -476,6 +516,7 @@ VIBE_REMOTE=1 VIBE_REMOTE_WORKSPACE='@remote/devbox/项目/smart-writer' \
 |---|---|
 | 连接复用不可用 | Windows 客户端的 OpenSSH 不支持 `ControlMaster`，每条命令一次握手 |
 | 无可用 `stat` | 无法在保留权限的前提下覆盖**已存在**文件（新建不受影响） |
+| 无 `timeout` | 命令超时只能断开本机 ssh，远端进程树可能残留；审计仍记 `remote.exec`（退出码 -1） |
 | `find` 不支持 `-printf` | 目录列举走 `ls`，拿不到条目类型与大小 |
 | `head` 不支持 `-c` | 大文件先整段传输再本地截断 |
 | 远端无 `python3` | 结构化操作退化为 POSIX 工具解析 |

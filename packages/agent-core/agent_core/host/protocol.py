@@ -17,6 +17,12 @@
 
 ## 事件（服务端 → 客户端，单向流，`GET /api/events`）
 
+鉴权（M35-H2）：令牌默认只认 `X-Vibe-Token` 请求头。EventSource 无法自定义
+请求头，因此事件流改用一次性 ticket：先 `POST /api/events/ticket`（带请求头）
+换票，再用 `GET /api/events?ticket=…` 连接；ticket 30 秒有效、取出即失效、
+仅对 `/api/events` 生效。断线重连必须重新换票（UI 已按指数退避自动重连）。
+`VIBE_ALLOW_QUERY_TOKEN=1` 是可关闭的兼容开关，打开后退回旧行为。
+
 每个事件形如 `{"id": 12, "type": "run.tool_call", "ts": ..., ...payload}`，
 `id` 单调递增，客户端断线重连时可通过 `Last-Event-ID` 或 `?since=` 补齐漏掉的事件，
 因此刷新页面不会丢失当前会话的上下文。
@@ -34,7 +40,7 @@
 | `run.approval` | 需要人工审批 | `runId` `approvalId` `tool` `risk` `reason` `preview{}` `draftPaths[]`（本次改动可生成草稿的工作区相对路径；空数组 = 没有可渲染的页面，界面据此隐藏「预览效果」入口 —— 只给路径，正文要用 `POST /api/preview/draft` 换 token） |
 | `run.approval_resolved` | 审批已处理 | `approvalId` `decision` |
 | `run.notice` | 提醒/警告 | `runId` `text` |
-| `run.plan` | 计划更新（P2-12，模型调用 `update_plan` 或用户手动勾选） | `runId` `steps[]`（`{id,text,status}`）`revision` |
+| `run.plan` | 计划更新（P2-12，模型调用 `update_plan` 或用户手动勾选） | `runId` `steps[]`（`{id,text,status}`）`revision`；可选 `spec{slug,path,verifyPath,acceptance[{id,text,result}]}` —— 仅 `VIBE_SPEC=1` 且存在已确认 spec 时出现，`result` 为 `passed`/`failed`/`skipped` |
 | `run.context` | 上下文用量（P2-17，每轮**裁剪之后** + 本轮收尾各一次） | `runId` `budgetTokens` `usedTokens` `segments{system,rules,history,toolOutputs}` `estimator` `trimmedLastRun` `cache` |
 | `run.subagent` | 子 Agent 进度（M3，一次 `task` 委派的生命周期） | `runId` `callId` `phase`（`started`/`iteration`/`tool`/`tool_result`/`notice`/`finished`/`failed`）+ 该 phase 的元数据（`index`/`total`/`name`/`risk`/`ok`/`text`/`chars`/`iterations`/`tool_calls`/`answer_chars`/`task_chars`/`error`）；**不含子 Agent 正文**（ADR-006） |
 | `run.finished` | 任务完成 | `runId` `answer` `stats{}` `changedFiles[]` `checkpointId`（本轮检查点 id，空 = 本轮没改文件） |
@@ -77,9 +83,10 @@
 | 方法与路径 | 作用 |
 |---|---|
 | `GET  /api/health` | 就绪探测（Electron 主进程靠它决定何时加载页面） |
-| `GET  /api/state` | 会话快照：配置、工具清单、风险分级、当前运行状态 |
-| `GET  /api/settings` | 模型 / 补全 / MCP / 联网检索设置（可编辑部分）：`{model, baseUrl, apiKeyMasked, apiKeySet, workspace, settingsPath, fimEnabled, completionMaxTokens, completionPrefixChars, completionSuffixChars, mcpEnabled, webEnabled, webSearchProvider, webSearchUrl, webSearchEndpoint, webFetchAllowPrivate, webAllowHosts, webDenyHosts, webTimeout, webMaxBytes, webSearchMaxResults, envLocked{…}, governance}`（`envLocked` 覆盖模型/补全/MCP/web 全部可持久化键：环境变量已设置的键为 true、界面改不动）；密钥只回末 4 位掩码；`webSearchEndpoint` 为按 provider 派生的只读展示（gateway = 治理面 `<server>/api/v1/search`，searxng = `webSearchUrl`） |
-| `POST /api/settings` | 保存模型 / 补全 / MCP / 联网检索设置：`{model?, baseUrl?, apiKey?, workspace?, fimEnabled?, completionMaxTokens?, completionPrefixChars?, completionSuffixChars?, mcpEnabled?, webEnabled?, webSearchProvider?("gateway" 或 "searxng"), webSearchUrl?, webAllowHosts?, webDenyHosts?, webFetchAllowPrivate?, webTimeout?(1~120), webMaxBytes?(1024~50000000), webSearchMaxResults?(1~20)?}`（字符串字段留空 = 保留原值；bool/数值字段仅在显式给出时落盘，`false`/`0` 均为合法值）→ `{ok, switched, settingsPath, settings, session}`；**空闲态**热替换 LLM 客户端并保留当前对话（执行中 409，治理面接管时 400），补全设置变更同时清空补全缓存，`mcpEnabled` 变更触发 `mcp_reload`、`webEnabled` 变更热增删 `web_search`/`web_fetch` 工具（其余 web 字段经 `ctx.config` 引用替换即时生效）。真源为用户级 `~/.vibe/settings.json`（`VIBE_SETTINGS` 可覆盖路径） |
+| `POST /api/events/ticket` | 换取一次性 SSE ticket：`{ticket, ttl}`；需 `X-Vibe-Token` 请求头，ticket 单次有效、仅对 `GET /api/events` 生效 |
+| `GET  /api/state` | 会话快照：配置、工具清单、风险分级、当前运行状态；等待审批时含 `pendingApproval`（`approvalId` 供 `POST /api/approval` 使用，**不需要 SSE 订阅**） |
+| `GET  /api/settings` | 模型 / 补全 / MCP / 联网检索设置（可编辑部分）：`{model, baseUrl, apiKeyMasked, apiKeySet, workspace, settingsPath, fimEnabled, completionMaxTokens, completionPrefixChars, completionSuffixChars, mcpEnabled, webEnabled, webSearchProvider, webSearchUrl, webSearchEndpoint, webFetchAllowPrivate, webAllowHosts, webDenyHosts, webTimeout, webMaxBytes, webSearchMaxResults, agentCliAllowed, envLocked{…}, governance}`（`envLocked` 覆盖模型/补全/MCP/web 以及 `agent_cli_allowed` 全部可持久化键：环境变量已设置的键为 true、界面改不动）；密钥只回末 4 位掩码；`webSearchEndpoint` 为按 provider 派生的只读展示（gateway = 治理面 `<server>/api/v1/search`，searxng = `webSearchUrl`） |
+| `POST /api/settings` | 保存模型 / 补全 / MCP / 联网检索设置：`{model?, baseUrl?, apiKey?, workspace?, fimEnabled?, completionMaxTokens?, completionPrefixChars?, completionSuffixChars?, mcpEnabled?, webEnabled?, webSearchProvider?("gateway" 或 "searxng"), webSearchUrl?, webAllowHosts?, webDenyHosts?, webFetchAllowPrivate?, webTimeout?(1~120), webMaxBytes?(1024~50000000), webSearchMaxResults?(1~20), agentCliAllowed?(逗号分隔串或数组；命令 basename)}`（字符串字段留空 = 保留原值；bool/数值字段仅在显式给出时落盘，`false`/`0` 均为合法值）→ `{ok, switched, settingsPath, settings, session}`；**空闲态**热替换 LLM 客户端并保留当前对话（执行中 409，治理面接管时 400），补全设置变更同时清空补全缓存，`mcpEnabled` 变更触发 `mcp_reload`、`webEnabled` 变更热增删 `web_search`/`web_fetch` 工具（其余 web 字段经 `ctx.config` 引用替换即时生效）。真源为用户级 `~/.vibe/settings.json`（`VIBE_SETTINGS` 可覆盖路径） |
 | `GET  /api/models?baseUrl=&apiKey=` | 列出端点可用模型名：`{baseUrl, models[]}`；`list_models()` 吞错返回空，**不代表不可达**（判可达性请用 `POST /api/model/test`） |
 | `POST /api/model/test` | 连通性探测（不落盘、无副作用）：`{baseUrl?, apiKey?}` → `{ok, message, baseUrl, models[]}`；先 `probe_endpoint()`（不吞错）确认可达，再 `list_models()`（吞错返回空） |
 | `POST /api/run` | `{text, refs?}` 提交任务；已有任务在跑时返回 409 |
@@ -87,11 +94,22 @@
 | `POST /api/interrupt` | 请求中断当前任务 |
 | `POST /api/reset` | 清空对话历史（不清审计） |
 | `GET  /api/tree` | 工作区文件树 |
+| `GET  /api/quick-open?query=` | 快速打开（M25，只读、本机 only）：`{available, files[{path,score}], scanned, truncated}`；按工作区相对路径做子序列模糊匹配，空查询按路径字典序返回前若干条；**远端工作区回 `available:false + reason`** |
 | `GET  /api/file?path=` | 读取单个文件（经路径沙箱，敏感文件会被拒）；返回含 `digest`（乐观锁指纹） |
 | `GET  /api/diffs` | 本会话累计产生的所有 diff |
+| `GET  /api/review?source=` | 本地代码审查（M35-E，只读）：只回缓存与当前 diff 指纹，**不触发检查**；`source` ∈ session/git（默认 session）→ `{enabled, source, available, reason, diffSha, files, paths[], rules, model}`；`VIBE_REVIEW=0` 时 403；远端工作区 400 |
+| `POST /api/review/rules` | 跑确定性规则（M35-E）：`{source?, paths?}` → `{source, diffSha, files, paths[], findings[], ms}`；任务执行中 409、路径越权 403、参数不合法 400；审计复用 `review.run` 只记计数 |
+| `POST /api/review/model` | 规则 + 模型判断（M35-E）：`{source?, paths?}` → `{source, diffSha, rules{…}, model{verdict, confidence, summary, needsHuman, reasons[], counts{}, truncated, findings[], modelError, dropped, reviewedPaths[], ms}}`；模型不能单独放行、规则 critical 强制 block；任务执行中 409 |
 | `GET  /api/git/status` | Git 仓库视图（P0-C，只读）：`gitinfo.status()` 输出 —— 分支 / upstream / ahead / behind / 改动条目 / 冲突清单；**非 git 仓库时回 `available:false + reason`**（不是 500） |
 | `GET  /api/git/branches` | 本地与远端分支清单（P0-C，只读）：`{available, branches[], current}` |
 | `GET  /api/git/diff?ref=&staged=&path=` | 相对某基准的 unified diff（P0-C，只读）；`path` 经 PathGuard，越权 403 |
+| `GET  /api/git/conflict?path=` | 冲突详情（M21，只读）：`{available, solvable, operation, stages, blocks[], markers, truncated}`；块含 `ours/theirs/base` 与行号；二进制 / 删除冲突 / 无标记回 `solvable:false + reason`；非冲突文件 400 |
+| `GET  /api/git/log?limit=&skip=&path=&ref=` | 提交列表（M21，只读）：`{available, commits[], limit, skip, nextSkip, hasMore}`；每页 1..500（默认 `git_history_limit`），`path` 过滤文件历史，非法修订 400 |
+| `GET  /api/git/show?ref=` | 提交详情（M21，只读）：`{commit, files[], patch, truncated, added, removed}`；补丁按 `git_commit_chars` 截断；未知提交 404 |
+| `GET  /api/git/blame?path=&ref=` | 逐行归属（M22，只读）：`{available, ok, path, ref, lines[{line, hash, short, author, email, date, summary, code}], truncated, chars}`；**整文件**，按完整行截断；未跟踪 / 二进制 `ok:false + reason`；路径越界 403 |
+| `GET  /api/git/file-log?path=&limit=&skip=&ref=` | 单文件提交历史（M22，只读，`--follow` 追改名）：`{available, commits[], limit, skip, nextSkip, hasMore, follow:true}`；每页 1..500（默认 `git_history_limit`）；非法修订 400 |
+| `GET  /api/git/compare?base=&head=` | 两个修订对比（M22，只读）：`{available, ok, same, base{ref,short}, head{ref,short}, files[], patch, truncated, added, removed}`；补丁按 `git_compare_chars` 截断；缺失/非法修订 400、未知修订 404 |
+| `GET  /api/git/graph?limit=&ref=` | 分支拓扑文本图（M22，只读）：`{available, lines[], limit, ref}`；`lines` 为等宽原样行，服务端不解析图形；行数 1..500（默认 `git_history_limit`）；非法修订 400 |
 | `POST /api/git/commit-message` | 生成提交信息文本（P0-C）**不提交**：`{}` → `{message, branch, files, added, removed}`；非仓库 / 无改动 400、模型失败 502 |
 | `POST /api/git/stage` | 暂存（B3，用户动作 ADR-028）：`{paths[], all?}` → 200 + 最新 status 快照；非仓库 `available:false`；git 失败 / 执行中 409；路径越界·敏感·`.vibe` 400 |
 | `POST /api/git/unstage` | 取消暂存（B3）：`{paths[], all?}`；unborn 仓库自动走 `rm --cached` |
@@ -105,11 +123,25 @@
 | `POST /api/rewrite` | 行内改写预览（D8）：`{path, startLine, endLine, instruction}` → `{token, hunks[], noChange, …}` |
 | `POST /api/rewrite/apply` | 应用勾选的 hunk（D8）：`{token, accepted[]}` → `{ok, changed, applied, total, …}` |
 | `POST /api/edit/save` | 编辑模式保存（D11）：`{path, content, expectedDigest}` → `{ok, changed, digest, …}` |
+| `GET  /api/search?q=&glob=&regex=&case=&context=&limit=` | 跨文件检索（M23，只读）：`{ok, query, regex, files[{path, hits[{line,column,text,match,before[],after[]}]}], filesScanned, hits, truncated}`；总命中 1..2000（默认 `search_max_results`）、上下文 0..5（默认 `search_context_lines`）；**正则非法 400**，不静默转字面量；跳过 `DEFAULT_IGNORED_DIRS`、二进制与 > 2 MiB 文件。**远端工作区透明路由**（M24）：同一端点扫远端根，响应追加 `connection`；正则搜索在远端无 `python3` 时带 `degraded:"grep-e"`（可能漏检 Python 专有语法） |
+| `POST /api/search/replace/preview` | 替换预览（M23，**不落盘、不写审计**）：`{query, replacement, regex?, case?, files[]}` → `{ok, files[{path,hits,expectedHits,added,removed,diff}], totalHits, errors[{path,reason}]}`；文件数 1..`replace_max_files`；替换词按字面量写入（`\1`、`$1` 不展开）。**远端工作区透明路由**（M24）：逐文件重读远端算 diff，仍不落盘，响应追加 `connection` |
+| `POST /api/search/replace` | 批量替换（M23，用户动作）：`{query, replacement, regex?, case?, files[], expectedHits{path:hits}}` → `{ok, changed, files[], checkpointId, added, removed, notice}`；服务端**重读工作区重算**，命中数与 `expectedHits` 不符 → 409 且整批不写；运行中 409、只读工作区 403、越界 403、超文件数 400；单事务 + 一个检查点，每个文件写一条 `edit.save`（`strategy:"replace"`）。**远端工作区**（M24）：逐文件本机留底 → 写 → 回读，审计复用 `remote.file`；远端无检查点，回 `checkpoint:false`、`checkpointId:""`；写阶段失败按旧字节回滚并在错误里列出「已恢复/未恢复」 |
 | `GET  /api/lsp/status` | 语言服务器（E）状态：`{available, mode, reason, servers[], running[]}` |
 | `GET  /api/lsp/diagnostics?path=` | 单文件诊断（E）：`{available, path, counts{}, diagnostics[]}` |
 | `GET  /api/lsp/definition?path=&line=&char=` | 跳转定义（E）：`{available, locations[]}` |
+| `GET  /api/lsp/implementation?path=&line=&char=` | 跳转到实现（M25，只读）：`{available, path, language, server, total, truncated, locations[]}`；服务器未声明 `implementationProvider` 时回 `available:false + reason`，**不发请求** |
+| `GET  /api/lsp/type-definition?path=&line=&char=` | 跳转到类型定义（M25，只读）：字段同上；未声明 `typeDefinitionProvider` 时如实不可用 |
+| `GET  /api/lsp/hover?path=&line=&char=` | 悬停文档（M26，只读）：`{available, path, language, server, total, truncated, contents[]{kind,text}}`；`kind` ∈ `markdown`/`plaintext`/`code`；总正文 8000 字符、单段 4000 封顶；未声明 `hoverProvider` 时如实不可用且**不发请求** |
+| `GET  /api/lsp/signature?path=&line=&char=` | 参数提示（M26，只读）：`{available, path, language, server, total, truncated, signatures[]{label, documentation, parameters[]{label, documentation}}, activeSignature, activeParameter}`；`[start,end]` 形式的参数标签已切成字符串；最多返回 5 条签名 |
+| `GET  /api/lsp/highlight?path=&line=&char=` | 同文件同名标记（M26，只读）：`{available, path, language, server, total, truncated, ranges[]{line,char,endLine,endChar,kind}}`；`line` 1 基、`char` 0 基，`kind` ∈ `read`/`write`/`text`；条数复用 `lsp_references_max`；未声明 `documentHighlightProvider` 时如实不可用 |
+| `GET  /api/lsp/completion?path=&line=&char=&trigger=` | 符号补全（M28，只读）：`{available, path, language, server, isIncomplete, total, truncated, items[]{label,kind,detail,documentation,insertText,sortText,filterText,deprecated,snippet,range?}}`；候选最多 200 条、`label` 300 / `detail` 200 / `documentation` 2000 字符封顶；`insertText` 已把 snippet 摘要化为纯文本；`additionalTextEdits` **不执行**；未声明 `completionProvider` 时如实不可用且**不发请求** |
+| `GET  /api/lsp/workspace-symbols?path=&query=` | 全仓符号搜索（M25，只读）：`{available, path, language, server, degraded, reason, total, truncated, symbols[]}`；`path` 为活动文件，用于选语言服务器；服务器支持 `workspace/symbol` 时走 LSP；不支持 / 不可用时**本机降级**为有界本地扫描并带 `degraded:"local-scan"`；远端工作区不降级 |
 | `POST /api/lsp/rename/preview` | 重命名预览（E）：`{path, line, char, newName}` → `{token, files[]{path,diff,added,removed,edits}}`，**不落盘** |
 | `POST /api/lsp/rename/apply` | 应用重命名（E）：`{token}` → `{ok, changed, files, paths[], added, removed}` |
+| `GET  /api/diagnostics` | 诊断概览（M20）：只读；`{enabled, app, session, config, subsystems, audit, timing, logs}`。`VIBE_DIAGNOSTICS=0` 时回 `{enabled:false, reason}`，不 spawn、不落盘、不外发 |
+| `POST /api/diagnostics/export` | 导出脱敏诊断包（M20）：`{}` → `{ok, format, filename, bytes, bundle}`；**只在本机生成**，由界面 Blob 下载，服务端不写盘；审计只记段数/字符数 |
+| `POST /api/diagnostics/selfcheck` | 启动自检（M20）：`{}` → `{ok, ms, checks[]{id,label,status,detail}, passed, warned, failed, skipped}`；检查项含模型服务/工作区/状态目录/审计链/会话库/git/LSP/索引/MCP |
+| `POST /api/diagnostics/repair` | 白名单自愈（M20）：`{}` → `{ok, ms, actions[]{id,label,ok,detail}}`；动作仅 `lsp.reset` / `mcp.reload` / `index.restart` / `audit.reverify` / `store.reopen`，不重启进程、不执行外部命令 |
 | `GET  /api/mcp/status` | 外部 MCP server 状态（P1-6）：`{enabled, configPath, servers[]{name,transport,command,args[],env{},url,available,reason,running,tools[]}, configError}`（`command`/`args`/`env` 回完整值，供界面原地编辑） |
 | `POST /api/mcp/reload` | 重读 MCP servers 配置（P1-6）：不落盘、不 409；重建 `mcp__*` 工具清单后返回最新 status |
 | `POST /api/mcp/servers` | 新增 / 替换一个 MCP server（L 管理面）：`{server{name,transport,command,args,url,env}}` → 最新 status；只写配置文件、不拼命令；未启用 400、执行中 409、治理面**接管运行时** 400、非法 400 |
@@ -156,11 +188,15 @@
 | `POST /api/schedules/{id}` | 更新定时任务（M10）：`{name?, schedule?, prompt?, enabled?}`（缺省字段保留原值）→ `{ok, job{…}}`；变更后重排 `nextRunAt`；不存在 404 |
 | `POST /api/schedules/{id}/delete` | 删除定时任务（M10）：`{}` → `{ok, deleted}`；已投出的后台任务不受影响；不存在回 `deleted:false` |
 | `POST /api/schedules/{id}/run` | 立即触发一次（M10）：`{}` → `{ok, taskId}`；**不改 `nextRunAt`**（不影响既有节奏）；不存在/未启用 404 或 400 |
-| `GET  /api/agents` | 智能体档案列表（M14-A，只读）：`{enabled, agents[]{id,name,role,systemPrompt,tools,enabled}, tools[]{只读工具名}}`；档案落 `<workspace>/.vibe/agents.json`，**恒随工作区**；`VIBE_MULTI_AGENT=0`（默认）时 400（fail-closed，不回空列表） |
-| `POST /api/agents` | 新增 / 更新一条档案（M14-A，用户本人动作 ADR-011）：`{profile{id?,name,role?,systemPrompt?,tools?,enabled?}}` → `{ok, agent}`；省略 `id` 即新增，给了 `id` 必须已存在；**落盘前校验**（名称唯一/长度、工具必须是只读白名单子集、提示词 ≤8KB、整文件 ≤256KB），坏档案拒收且**不落盘**；`tools` 省略 = 全部只读工具、`[]` = 不给工具 |
+| `GET  /api/agents` | 智能体档案列表（M14-A，只读）：`{enabled, agents[]{id,name,role,systemPrompt,tools,enabled,backend{kind,ref}}, tools[]{只读工具名}}`；档案落 `<workspace>/.vibe/agents.json`，**恒随工作区**；`VIBE_MULTI_AGENT=0`（默认）时 400（fail-closed，不回空列表） |
+| `POST /api/agents` | 新增 / 更新一条档案（M14-A，用户本人动作 ADR-011）：`{profile{id?,name,role?,systemPrompt?,tools?,enabled?,backend?}}` → `{ok, agent}`；省略 `id` 即新增，给了 `id` 必须已存在；**落盘前校验**（名称唯一/长度、工具必须是只读白名单子集、提示词 ≤8KB、整文件 ≤256KB），坏档案拒收且**不落盘**；`tools` 省略 = 全部只读工具、`[]` = 不给工具；`backend` 省略 = 保留原值（M34-A：`{kind:"builtin"|"cli", ref}` 只指向 `.vibe/agent-backends.json` 的连接，命令不在档案里） |
 | `POST /api/agents/delete` | 删除一条档案（M14-A）：`{id}` → `{ok, deleted}`；不存在 400；`VIBE_MULTI_AGENT=0` 时 400 |
+| `GET  /api/agent-backends` | 外部发言后端连接清单（M34-B，只读）：`{enabled, path, allowedCommands[], backends[]{id,kind,command,args,input,timeout,maxOutputBytes,stream,allowed}, error}`；`allowed` 表示该命令是否在用户级白名单内；**坏 JSON 不抛 400**，而是回 `error`+空列表（界面可整份重写，运行时仍 fail-closed）；`VIBE_MULTI_AGENT=0` 时 400 |
+| `POST /api/agent-backends` | 整份重写连接清单（M34-B，用户本人动作 ADR-011）：`{backends[]{id,kind:"cli",command,args?,input?("stdin"),timeout?,maxOutputBytes?,stream?}}` → `{ok, …GET 同款}`；`stream` 省略 = 关闭（M35-B：开启后讨论界面按行增量显示，Codex 建议配合 `exec --json`）；**先全量校验再原子替换**，任一条非法（命令不在白名单 / 重复 id / 超限）整体拒收且不落盘（400）；落点 `<workspace>/.vibe/agent-backends.json`，恒随工作区 |
+| `POST /api/agent-backends/test` | 连接自检（M34-B，只读探测）：`{id}` → `{ok, probe{id,ok,executable,version,login,detail}}`；只跑 `--version`（Codex 另跑 `login status`），**不发起真实发言、不消耗额度**；连接不存在 400 |
 | `GET  /api/discussions` | 最近讨论摘要（M14-C，只读）：`{enabled, activeId, discussions[]{id,topic,state,terminationReason,rounds,participants}}`；**不含发言正文**；`VIBE_MULTI_AGENT=0` 时 400 |
-| `POST /api/discussions` | 开始一场讨论（M14-C，用户本人动作 ADR-011）：`{topic, participants[], moderator, maxRounds?, speakerPolicy?, requestId}` → `{ok, discussionId, state}`；`moderator` 与 `requestId` **必填**（缺失/档案不存在 400）；同一 `requestId` 重放返回原讨论（`reused:true`）；已有一场在跑且 requestId 不同 → 409 |
+| `POST /api/discussions` | 开始一场讨论（M14-C，用户本人动作 ADR-011）：`{topic, participants[], moderator, maxRounds?, speakerPolicy?, requestId}` → `{ok, discussionId, state}`；`moderator` 与 `requestId` **必填**（缺失/档案不存在 400）；同一 `requestId` 重放返回原讨论（`reused:true`）；已有一场在跑且 requestId 不同 → 409；可选 `plan`（M35-A 自动识别模式）：携带时 `participants` / `moderator` 以 plan 为准，临时角色不写入 `agents.json` |
+| `POST /api/discussions/plan` | 按议题识别临时角色（M35-A，用户本人动作）：`{topic}` → `{ok, plan:{rationale, source:"model" 或 "rule", participants[]{id,name,role,focus,systemPrompt}, moderator{...}}}`；只做一次模型调用（失败走规则兜底），**不落盘、不建讨论记录**；空议题 400，`VIBE_MULTI_AGENT=0` 时 400 |
 | `GET  /api/discussions/{id}?after=<seq>` | 单场详情（M14-C）：全量 `Discussion.to_dict()`；带 `after` 时只返回 `seq > after` 的增量 Turn（刷新续播）；不存在 400 |
 | `POST /api/discussions/{id}/message` | 讨论中用户插话（M14-C）：`{text}` → `{ok, chars}`；在下一个模型边界注入，优先级最高；讨论未在进行中 400，空文本 400 |
 | `POST /api/discussions/{id}/resume` | 续跑 `interrupted` / `stopped` 的讨论（M14-C）：`{}` → `{ok, discussionId}`；从最后一个未完成 Turn 接着跑；状态不允许 400，已有讨论在跑 409 |
@@ -196,6 +232,10 @@
    不能给自己排班。界面上的操作等同用户在文件系统里手改 `scheduler.db`。
 3. **默认关 + 逐字节一致**。`VIBE_SCHEDULER=0`（默认）时不建 store、不起线程、
    不注册端点（POST 400 / GET 回空），与未实现前完全一致。
+4. **状态分两步报**。投出时记 `triggered`，后台任务到终态后再回填
+   `succeeded` / `failed` / `cancelled` / `timeout`。回填只按 `lastTaskId`
+   匹配，任务删除或重排后迟到的回调不会写到别的任务上；`run` 仍不改
+   `nextRunAt`，回填也不改。
 
 ### 远程设备文件工作面（M11）的四条边界
 
@@ -321,7 +361,8 @@ LSP 只做三件事：**看看有什么诊断、跳到定义、改名**。三条
 两条约束（详见 ADR-020）：
 
 1. **预算口径可切换、默认不变** —— 配了 `VIBE_CONTEXT_BUDGET_TOKENS` 才按 token
-   估算裁剪；不配仍走 `VIBE_MAX_CONTEXT_CHARS` 的字符口径，**裁剪时机与请求体
+   估算裁剪；它为空时可用 `VIBE_CONTEXT_WINDOW_TOKENS × VIBE_CONTEXT_BUDGET_RATIO`
+   推导（两者都为 0 则仍走 `VIBE_MAX_CONTEXT_CHARS` 的字符口径），**裁剪时机与请求体
    逐字节一致**。`/api/context/stats` 与 `run.context` 报的分段**恒为 token**
    （估算器总在，缺 tiktoken 走启发式），`budgetTokens: 0` 表示这套部署按字符
    裁剪 —— 界面据此只显示用量、不画进度条。
@@ -479,6 +520,14 @@ TEST_FINISHED = "test.finished"
 # 一条独立通道，不是 Agent 的一轮任务（详见模块头的「交互式终端」边界）。
 TERM_DATA = "term.data"
 TERM_EXIT = "term.exit"
+# 调试器（M17 / ADR-044）。与 `term.*` / `run.*` 分开：调试是**用户本人**
+# 在面板上发起的独立通道，不是 Agent 的一轮任务；执行中（`run.*` 活跃）
+# 直接拒绝开始调试，避免「一边改文件一边被断点停住」的语义混乱。
+# 只带元数据（会话归属、状态、原因枚举、文件/行、线程）；
+# **不含变量值、源码正文**（ADR-006）。`debug.output.text` 是程序输出，
+# 只回本机界面，同样不进审计。
+DEBUG_STATE = "debug.state"
+DEBUG_OUTPUT = "debug.output"
 # 客户端自动更新（M9）。同样与 `run.*` 分开：检查/下载不是 Agent 的一轮任务，
 # 而是壳在启动时或在菜单里发起的一次本机维护动作。`update.staged` 只带
 # staging 路径 —— 壳据此做形态校验后自己 spawn 安装器（核永不执行安装）。
@@ -528,6 +577,8 @@ DISCUSSION_TURN = "discussion.turn"
 DISCUSSION_CONSENSUS = "discussion.consensus"
 DISCUSSION_FINISHED = "discussion.finished"
 DISCUSSION_MESSAGE = "discussion.message"
+DISCUSSION_VOTE = "discussion.vote"
+DISCUSSION_EVIDENCE = "discussion.evidence"
 DISCUSSION_FAILED = "discussion.failed"
 
 # ---- 审批决定 --------------------------------------------------------------

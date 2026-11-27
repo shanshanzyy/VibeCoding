@@ -23,7 +23,7 @@ from .base import (
     ToolSpec,
     wrap_untrusted,
 )
-from .search import _iter_files
+from .search import iter_files
 from .symbols import (
     KIND_FUNC,
     KIND_TYPE,
@@ -58,7 +58,7 @@ def _repo_map(ctx: ToolContext, args: dict) -> ToolResult:
     symbol_count = 0
     by_dir: dict[str, list[str]] = {}
 
-    for path in _iter_files(root):
+    for path in iter_files(root):
         if scanned >= max_files or symbol_count >= max_symbols:
             break
         if not supports(path.suffix):

@@ -32,6 +32,7 @@ from typing import Any
 from .. import __version__
 from .. import gitinfo
 from ..config import Config
+from ..diagnostics import LOGS, TIMING
 from ..context import (
     MAX_REF_ITEMS,
     iter_workspace_dirs,
@@ -66,14 +67,26 @@ from .files import (
 from .security import Forbidden, HostGuard
 from .session import BusyError, Session, StaleFileError
 from .settings import (
+    effective_agent_mode_overrides,
+    effective_approval_overrides,
     effective_completion_overrides,
     effective_mcp_overrides,
     effective_model_overrides,
+    effective_vision_overrides,
     effective_web_overrides,
     env_locked_fields,
+    distribution_settings,
     load_settings,
     save_settings,
     settings_path,
+)
+from .model_profiles import (
+    find_profile,
+    load_profiles,
+    public_view as profiles_public_view,
+    profiles_path,
+    save_profiles,
+    upsert_profile,
 )
 from .store import SessionStore, default_session_db_path, validate_message_group
 from . import protocol as P
@@ -97,6 +110,19 @@ def _require_int_range(value: Any, field: str, low: int, high: int) -> int:
     if not (low <= value <= high):
         raise ValueError(f"{field} 需在 {low}~{high} 之间")
     return value
+
+
+def _mask_key(key: str) -> str:
+    """密钥只回末 4 位。GET / POST 设置接口共用同一口径，响应里绝不出现明文。"""
+    return ("•" * max(0, len(key) - 4) + key[-4:]) if key else ""
+
+
+def _distribution_policy() -> dict[str, Any]:
+    """用户级分发策略（密钥 + 强制签名），供设置面板只读展示。"""
+    try:
+        return distribution_settings()
+    except Exception:  # noqa: BLE001 — 设置读取失败不该拖垮整个设置页
+        return {"key": "", "require_signed": False}
 
 
 def _body_flag(body: dict[str, Any], *names: str) -> bool | None:
@@ -251,6 +277,9 @@ _PREVIEW_MAX_BYTES = PREVIEW_MAX_BYTES
 # `/api/visual/check` 的请求体上限：base64 截图会比原始字节大 4/3，
 # 再留一点 JSON 外壳余量（与上传图片同一口径）。
 _VISUAL_MAX_BODY_BYTES = (8 << 20) * 4 // 3 + 65536
+# `/api/upload-file` 的上限：附件原始字节 20 MB（与 session.UPLOAD_MAX_BYTES 同口径），
+# base64 放大 4/3 后再留一点 JSON 外壳余量。
+_UPLOAD_MAX_BODY_BYTES = (20 << 20) * 4 // 3 + 65536
 
 # 上下文引用（P0-A）支持的意图类型。正文一律由后端解析，这里只认「意图」。
 # 这三种同时也是 `/api/refs` 的**候选**类型（能在工作区里扫出来）。
@@ -258,15 +287,20 @@ _REF_TYPES = ("file", "folder", "symbol")
 # `validate_refs` 额外接受 `image`（N/P1-10）：图片来自 `/api/upload-image` 上传，
 # 不是扫描候选，因此不列入上面那份（否则 `/api/refs?type=image` 会是个空接口）。
 _REF_VALUE_TYPES = _REF_TYPES + ("image",)
+# 扩展引用（M35-E2）：只在 `context_refs_extended` 开启时接受。
+# `web` 没有可扫描的候选（由用户手填 URL），`term` / `docs` 走 `/api/refs` 候选。
+_EXTENDED_REF_TYPES = ("term", "web", "docs")
 _MAX_REF_VALUE_CHARS = 500
 
 
-def validate_refs(raw: Any) -> list[dict[str, str]]:
+def validate_refs(raw: Any, *, extended: bool = False) -> list[dict[str, str]]:
     """校验前端的引用意图列表。形状非法即 `ValueError`（由统一入口回 400）。
 
     刻意严格：前端 bug 应该当场暴露，而不是被静默丢弃后让人以为
     「我明明 @ 了那个文件」。正文不在这里读 —— 那是 `context.resolve_refs`
     经 `PathGuard` 的事。
+
+    ``extended`` 开启后才额外接受 term / web / docs；关闭时错误文案与改造前一致。
     """
     if raw in (None, "", []):
         return []
@@ -275,15 +309,16 @@ def validate_refs(raw: Any) -> list[dict[str, str]]:
     if len(raw) > MAX_REF_ITEMS:
         raise ValueError(f"refs 过多（上限 {MAX_REF_ITEMS}）")
 
+    allowed = _REF_VALUE_TYPES + (_EXTENDED_REF_TYPES if extended else ())
     cleaned: list[dict[str, str]] = []
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"refs[{index}] 必须是对象")
         rtype = str(item.get("type") or "").strip().lower()
         value = str(item.get("value") or "").strip()
-        if rtype not in _REF_VALUE_TYPES:
+        if rtype not in allowed:
             raise ValueError(
-                f"refs[{index}].type 非法：{rtype!r}（仅 {'/'.join(_REF_VALUE_TYPES)}）"
+                f"refs[{index}].type 非法：{rtype!r}（仅 {'/'.join(allowed)}）"
             )
         if not value:
             raise ValueError(f"refs[{index}].value 不能为空")
@@ -617,6 +652,55 @@ class ServerContext:
         api_key = str(body.get("apiKey") or "").strip()
         workspace = str(body.get("workspace") or "").strip()
 
+        # 模型档案（P3+）：`profileId` = 直接启用某条已存档案。密钥由服务端从档案里
+        # 取，**不经前端往返**；显式给出的 model/baseUrl 仍可临时覆盖档案值。
+        profile_id = str(body.get("profileId") or "").strip()
+        if profile_id:
+            prof = find_profile(profile_id)
+            if prof is None:
+                raise ValueError("模型档案不存在（可能已被删除），请刷新后重试")
+            model = model or prof["model"]
+            base_url = base_url or prof["base_url"]
+            api_key = api_key or prof.get("api_key", "")
+
+        # 「保存当前为档案」：只登记当前生效配置，不改动任何配置项。
+        save_profile_as = str(body.get("saveProfileAs") or "").strip()[:40]
+        if "saveProfileAs" in body and not save_profile_as:
+            raise ValueError("档案名不能为空")
+
+        # 档案清单覆盖（新增 / 改名 / 删除）。密钥留空 = 保持原档案密钥。
+        profiles_dirty = False
+        if "modelProfiles" in body:
+            raw_profiles = body.get("modelProfiles")
+            if not isinstance(raw_profiles, list):
+                raise ValueError("modelProfiles 必须是数组")
+            merged: dict[str, dict[str, Any]] = {
+                p["id"]: dict(p) for p in load_profiles()
+            }
+            fresh: list[dict[str, Any]] = []
+            for item in raw_profiles:
+                if not isinstance(item, dict):
+                    raise ValueError("modelProfiles 每一项必须是对象")
+                pid = str(item.get("id") or "").strip()
+                model_v = str(item.get("model") or "").strip()
+                base_v = str(item.get("baseUrl") or item.get("base_url") or "").strip().rstrip("/")
+                key_v = str(item.get("apiKey") or item.get("api_key") or "").strip()
+                if not model_v or not base_v:
+                    raise ValueError("档案必须包含模型名与接入地址")
+                entry = {
+                    "name": str(item.get("name") or "").strip(),
+                    "model": model_v,
+                    "base_url": base_v,
+                    "api_key": key_v,
+                }
+                if pid and pid in merged:
+                    old = merged[pid]
+                    entry["api_key"] = key_v or old.get("api_key", "")
+                    entry["name"] = entry["name"] or old.get("name") or model_v
+                fresh.append(entry)
+            save_profiles(fresh)
+            profiles_dirty = True
+
         changes: dict[str, Any] = {}
         if model:
             changes["model"] = model
@@ -643,6 +727,18 @@ class ServerContext:
         # MCP 开关（L 管理面）：按显式存在判断 —— false 也必须能落盘（关闭）。
         if "mcpEnabled" in body:
             changes["mcp_enabled"] = _require_bool(body["mcpEnabled"], "mcpEnabled")
+        # Skill 启用开关（M36-A）：同上，false 也要落盘。切换后热加载技能目录。
+        if "skillsEnabled" in body:
+            changes["skills_enabled"] = _require_bool(body["skillsEnabled"], "skillsEnabled")
+        # 图片输入（多模态）：默认 off —— 图片会随请求发往模型端点，必须由用户
+        # 显式选择；环境变量已锁定时界面修改一律 400。
+        if "visionMode" in body:
+            if os.environ.get("VIBE_VISION"):
+                raise ValueError("visionMode 已被环境变量 VIBE_VISION 锁定")
+            mode = str(body.get("visionMode") or "").strip().lower()
+            if mode not in ("off", "auto", "on"):
+                raise ValueError("visionMode 只支持 off / auto / on")
+            changes["vision_mode"] = mode
         # 联网检索（M7）：字符串键沿用「空串=不改」；bool/int 按显式存在判断。
         # provider 是枚举，非法值**保存时就报错**（外层转 400）—— 界面存了个
         # 不认识的值却回「成功」，比直接失败更误导。
@@ -679,7 +775,94 @@ class ServerContext:
             changes["web_search_max_results"] = _require_int_range(
                 body["webSearchMaxResults"], "webSearchMaxResults", 1, 20
             )
-        if not changes and not workspace:
+        # 多智能体讨论 / 协作执行（M30）：按显式存在判断，false 也必须能落盘。
+        if "multiAgentEnabled" in body:
+            changes["multi_agent_enabled"] = _require_bool(
+                body["multiAgentEnabled"], "multiAgentEnabled"
+            )
+        if "collaborationEnabled" in body:
+            changes["collaboration_enabled"] = _require_bool(
+                body["collaborationEnabled"], "collaborationEnabled"
+            )
+        # 审批模式（Composer V2）：只切 SAFE 级自动放行。REVIEW 级审批
+        # 不可关闭（ADR-008），因此这里没有「完全访问」分支。
+        if "autoApproveSafe" in body:
+            if os.environ.get("VIBE_AUTO_APPROVE_SAFE"):
+                raise ValueError(
+                    "autoApproveSafe 已被环境变量 VIBE_AUTO_APPROVE_SAFE 锁定"
+                )
+            changes["auto_approve_safe"] = _require_bool(
+                body["autoApproveSafe"], "autoApproveSafe"
+            )
+        # M34-B：外部发言后端的命令白名单。列表或逗号分隔串都接受；
+        # 非法命令名当场 400 —— 与其它枚举键同一「保存时就报错」纪律。
+        if "agentCliAllowed" in body:
+            from ..agents.backends import BackendError, parse_allowed_commands
+
+            raw_allowed = body.get("agentCliAllowed")
+            if isinstance(raw_allowed, (list, tuple)):
+                raw_allowed = ",".join(str(item) for item in raw_allowed)
+            try:
+                allowed = parse_allowed_commands(str(raw_allowed or ""))
+            except BackendError as exc:
+                raise ValueError(str(exc)) from exc
+            changes["agent_cli_allowed"] = ",".join(allowed)
+        # 本地分发（M35-C）：密钥与「强制签名」策略走独立补丁 ——
+        # 不进 `changes`，避免把非模型字段塞进 Config 重建；只改密钥也能成功。
+        secret_patch: dict[str, Any] = {}
+        remove_keys: list[str] = []
+        if "distributionKey" in body:
+            text = str(body.get("distributionKey") or "").strip()
+            if text:
+                if len(text) < 16 or len(text) > 256:
+                    raise ValueError("distributionKey 长度需在 16–256 个字符之间")
+                if any(ord(ch) < 32 for ch in text):
+                    raise ValueError("distributionKey 不能包含控制字符")
+                secret_patch["distribution_key"] = text
+        if body.get("distributionKeyClear") is True:
+            remove_keys.append("distribution_key")
+        if "distributionRequireSigned" in body:
+            secret_patch["distribution_require_signed"] = _require_bool(
+                body["distributionRequireSigned"], "distributionRequireSigned"
+            )
+        # 办公生态连接器（M35-F）：webhook 是用户级密钥，只落 settings.json；
+        # 门控关闭或已被环境变量锁定时直接 400 —— 关闭态不接受任何连接器写入。
+        if "connectorWebhook" in body or body.get("connectorWebhookClear") is True:
+            if not self.session.config.connector_enabled:
+                raise ValueError("连接器未启用（VIBE_CONNECTOR=0）")
+            if os.environ.get("VIBE_CONNECTOR_WEBHOOK"):
+                raise ValueError(
+                    "connectorWebhook 已被环境变量 VIBE_CONNECTOR_WEBHOOK 锁定"
+                )
+            if body.get("connectorWebhookClear") is True:
+                remove_keys.append("connector_webhook")
+            else:
+                from ..connector import validate_webhook
+
+                try:
+                    secret_patch["connector_webhook"] = validate_webhook(
+                        str(body.get("connectorWebhook") or "")
+                    )
+                except ValueError as exc:
+                    raise ValueError(str(exc)) from exc
+        # 连接器渠道（M35 遗留收口）：非密钥、可回显。与 webhook 同门控、
+        # 同环境变量锁定纪律；非法枚举在保存时直接 400。
+        if "connectorProvider" in body:
+            if not self.session.config.connector_enabled:
+                raise ValueError("连接器未启用（VIBE_CONNECTOR=0）")
+            if os.environ.get("VIBE_CONNECTOR_PROVIDER"):
+                raise ValueError(
+                    "connectorProvider 已被环境变量 VIBE_CONNECTOR_PROVIDER 锁定"
+                )
+            from ..connector import PROVIDERS
+
+            provider = str(body.get("connectorProvider") or "").strip().lower()
+            if provider not in PROVIDERS:
+                raise ValueError(
+                    "connectorProvider 只支持：" + " / ".join(PROVIDERS)
+                )
+            secret_patch["connector_provider"] = provider
+        if not changes and not workspace and not secret_patch and not remove_keys and not profiles_dirty and not save_profile_as:
             raise ValueError("没有需要修改的配置项")
 
         with self._switch_lock:
@@ -687,17 +870,35 @@ class ServerContext:
             if current.state != P.STATE_IDLE:
                 raise BusyError("任务执行中，无法修改模型设置，请先中断或等任务结束")
             if current.governance is not None and is_config_locked(current.governance):
-                raise ValueError("治理面已接管模型接入，界面不支持修改模型配置")
+                raise ValueError("治理面已接管本机配置，界面不支持修改设置")
             # MCP 开关真的变了才重建实例：不变时保持进程原样，避免无谓重启。
             mcp_changed = (
                 "mcp_enabled" in changes
                 and changes["mcp_enabled"] != current.config.mcp_enabled
+            )
+            # Skill 启用开关真的变了才重扫目录：否则 agent.skills 与配置脱节。
+            skills_changed = (
+                "skills_enabled" in changes
+                and changes["skills_enabled"] != current.config.skills_enabled
             )
             # 联网开关（M7）真的变了才增删工具：不变时连 registry 都不碰。
             web_changed = (
                 "web_enabled" in changes
                 and changes["web_enabled"] != current.config.web_enabled
             )
+            # 多智能体 / 协作开关真的变了才做前置检查与清理。
+            multi_changed = (
+                "multi_agent_enabled" in changes
+                and changes["multi_agent_enabled"] != current.config.multi_agent_enabled
+            )
+            collab_changed = (
+                "collaboration_enabled" in changes
+                and changes["collaboration_enabled"] != current.config.collaboration_enabled
+            )
+            if multi_changed and not changes["multi_agent_enabled"] and current.discussion_active():
+                raise BusyError("已有讨论正在进行，无法关闭多智能体，请先停止讨论")
+            if collab_changed and not changes["collaboration_enabled"] and current.collaboration_active():
+                raise BusyError("协作任务正在执行，无法关闭协作，请先停止项目")
             if changes:
                 new_config = replace(current.config, **changes)
                 client = OpenAICompatClient(
@@ -726,6 +927,10 @@ class ServerContext:
             # （关→摘除、开→并入）。读的是刚更新的 current.agent.config。
             if mcp_changed:
                 current.mcp_reload()
+            # Skill 启用开关切换：按新配置重扫技能目录，热更新 agent.skills，
+            # 让 `/` 斜杠补全与 `run_skill` 立刻反映开 / 关。
+            if skills_changed:
+                current.reload_skills()
             # 联网开关切换（M7）：摘掉或并入 web 工具。web_reload 同时把
             # agent.ctx.config 换成新对象 —— 其余 web 字段（host 名单 / 超时 /
             # 上限）不摘工具，靠 ctx.config 引用替换即可生效。
@@ -733,10 +938,23 @@ class ServerContext:
                 current.web_reload()
             elif changes:
                 current.agent.ctx.config = current.agent.config
+            # 关闭协作执行时释放服务；下次开启按需重建（项目数据仍在 .vibe 里）。
+            if collab_changed and not changes["collaboration_enabled"]:
+                current.disable_collaboration()
 
         # 落盘：只写显式给出的非空字段（save_settings 本身忽略空值）。
         if changes:
             save_settings(changes)
+        if secret_patch or remove_keys:
+            save_settings(secret_patch, remove=remove_keys)
+        # 模型档案（P3+）：切过模型/端点就把当前生效配置自动收进档案 ——
+        # 「以前加过的自然保留」，下次在档案列表里直接选用。
+        if any(k in changes for k in ("model", "base_url", "api_key")):
+            live = self.session.config
+            upsert_profile(live.model, live.base_url, live.api_key or "")
+        elif save_profile_as:
+            live = self.session.config
+            upsert_profile(live.model, live.base_url, live.api_key or "", save_profile_as)
 
         # 切工作区放在锁外：switch_workspace 自己要取同一把非重入锁，
         # 在锁内调用会自锁死。它自己会再断言一次空闲态。
@@ -746,12 +964,26 @@ class ServerContext:
             switched = True
 
         session = self.session
+        # 审批模式是用户本人动作，只记布尔，不记任何工具或命令内容。
+        if "auto_approve_safe" in changes:
+            session.agent.audit.record(
+                "approval.mode", auto=bool(changes["auto_approve_safe"])
+            )
         self.bus.publish(P.event(P.SESSION_READY, **session.describe()))
+        # 与 GET 同口径：设置视图不回明文密钥（前端也不用这个字段回填）。
+        stored = dict(load_settings())
+        stored.pop("api_key", None)
+        stored.pop("distribution_key", None)
+        stored.pop("connector_webhook", None)
         return {
             "ok": True,
             "switched": switched,
             "settingsPath": str(settings_path()),
-            "settings": load_settings(),
+            "settings": stored,
+            # 档案视图只回掩码（settings 里的明文密钥已剥掉，这里同样不含明文）。
+            "modelProfiles": profiles_public_view(
+                session.config.model, session.config.base_url
+            ),
             "session": session.describe(),
         }
 
@@ -849,6 +1081,7 @@ class VibeHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         headers = {k: v for k, v in self.headers.items()}
         self._body_remaining = int(self.headers.get("Content-Length") or 0)
+        started = time.perf_counter()
         try:
             self._route(method, path, query, headers)
         finally:
@@ -856,6 +1089,9 @@ class VibeHandler(BaseHTTPRequestHandler):
             # 下残留字节会在关连接时触发 TCP RST，客户端读响应体即报
             # ConnectionAbortedError；残留字节还会污染同一连接上的下一请求。
             self._drain_body()
+            # 诊断采样（M20）：HTTP 分发层只记一个 span，不按路径分桶 ——
+            # 路径基数会随端点增长，分桶会让界面表格失控。
+            TIMING.record("http", (time.perf_counter() - started) * 1000)
 
     def _route(
         self,
@@ -901,12 +1137,25 @@ class VibeHandler(BaseHTTPRequestHandler):
             # 请求体不合法等客户端错误，不该报 500
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
         except Exception as exc:  # noqa: BLE001 — 服务端绝不能因单个请求崩掉
+            # 500 是唯一会「静默消失」的一类错误（界面只看到一句 error），
+            # 所以同时进内存日志环，供诊断包带走。
+            LOGS.add("error", "http", f"{method} {path}: {type(exc).__name__}: {exc}")
             self._send_json(
                 {"error": f"{type(exc).__name__}: {exc}"},
                 status=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
     # ------------------------------------------------------------------ API
+    def _handle_diagnostic_action(self, action: Any) -> None:
+        """诊断动作的统一入口：关闭时回 400，其余异常交给 `_route` 的 500 分支。"""
+        try:
+            self._send_json(action())
+        except ValueError as exc:
+            self._send_json(
+                {"ok": False, "available": False, "reason": str(exc)},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+
     def _handle_api(self, method: str, path: str, query: dict[str, list[str]]) -> None:
         ctx = self.server.ctx  # type: ignore[attr-defined]
         session = ctx.session
@@ -915,6 +1164,700 @@ class VibeHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {"ok": True, "ready": True, "version": __version__, "pid": os.getpid()}
             )
+            return
+
+        # ---- 诊断与自愈（M20）：只读概览 + 三个用户动作 -------------------
+        # 关闭（VIBE_DIAGNOSTICS=0）时概览回 enabled:false，动作端点 400 ——
+        # 与界面隐藏面板同一道门，不留下「接口还在但按钮没了」的半开状态。
+        if path == "/api/diagnostics" and method == "GET":
+            self._send_json(session.diagnostics_overview())
+            return
+
+        if path == "/api/diagnostics/export" and method == "POST":
+            self._handle_diagnostic_action(session.diagnostics_bundle)
+            return
+
+        if path == "/api/diagnostics/selfcheck" and method == "POST":
+            self._handle_diagnostic_action(session.diagnostics_selfcheck)
+            return
+
+        if path == "/api/diagnostics/repair" and method == "POST":
+            self._handle_diagnostic_action(session.diagnostics_repair)
+            return
+
+        # ---- 办公套件（P0 骨架）：四个 stub 状态端点 -------------------------
+        # 当前只回占位 JSON；P1 接 ppt-master、P1.5 接 Word-Formatter-Pro、
+        # P1.6 接 PaddleOCR、P2 接 FunASR 时替换为真实流水线状态。
+        # 与界面按钮同一道门：关闭（VIBE_PPT=0 等）时 400 fail-closed，
+        # 不留「按钮没了但接口还能调」的半开状态。
+        if path.startswith("/api/office/") and path.endswith("/status") and method == "GET":
+            feature = path[len("/api/office/"):-len("/status")]
+            gates = {
+                "ppt": session.config.office_ppt_enabled,
+                "meeting": session.config.office_meeting_enabled,
+                "docformat": session.config.office_docformat_enabled,
+                "convert": session.config.office_convert_enabled,
+                "gjb": session.config.office_gjb_enabled,
+                "secret": session.config.office_secret_enabled,
+                "quiz": session.config.office_quiz_enabled,
+                "proof": session.config.office_proof_enabled,
+            }
+            if feature not in gates:
+                self._send_json(
+                    {"error": f"未知办公技能: {feature}"}, status=HTTPStatus.NOT_FOUND
+                )
+                return
+            if not gates[feature]:
+                raise ValueError(
+                    f"办公技能未启用（设置 VIBE_{feature.upper()}=1 后重启内核）"
+                )
+            ready = {
+                "gjb": "军标排版已就绪（GJB 页边距/页码/密级标识注入）",
+                "secret": "涉密审查已就绪（规则引擎 + LLM 语义双通道）",
+                "quiz": "AI 出题已就绪（资料 → 试题 → Word 试卷）",
+                "proof": "文档纠错已就绪（LLM 分段审校 → 报告 + 修订稿）",
+            }
+            self._send_json(
+                {
+                    "ok": True,
+                    "available": feature in ready,
+                    "feature": feature,
+                    "message": ready.get(
+                        feature, "P0 骨架：技能流水线尚未接入（P1/P1.5/P1.6/P2 逐个落地）"),
+                }
+            )
+            return
+
+        # ---- PPT 生成（P1）：ppt-master SVG→PPTX 流水线 -------------------------
+        if path == "/api/office/ppt/upload-source" and method == "POST":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.ppt import save_source_upload
+            self._send_json(save_source_upload(Path(session.config.workspace), name, data))
+            return
+
+        if path == "/api/office/ppt/upload-template" and method == "POST":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.ppt import save_template
+            self._send_json(save_template(Path(session.config.workspace), name, data))
+            return
+
+        if path == "/api/office/ppt/templates" and method == "GET":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            from ..office.ppt import list_templates
+            self._send_json({"ok": True, "templates": list_templates(Path(session.config.workspace))})
+            return
+
+        if path == "/api/office/ppt/generate" and method == "POST":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            body = self._read_json_body()
+            topic = str(body.get("topic", "")).strip()
+            source_material = str(body.get("source_material", ""))
+            page_count = int(body.get("page_count", 6))
+            template_id = str(body.get("template_id", "")).strip() or None
+            if not topic:
+                self._send_json({"ok": False, "error": "主题不能为空"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            from ..office.ppt import start_generate_task, has_running_task
+            if has_running_task():
+                self._send_json(
+                    {"ok": False, "error": "已有生成任务在运行，请等待完成后再提交"},
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
+            task_id = start_generate_task(
+                topic,
+                source_material,
+                workspace=Path(session.config.workspace),
+                llm_client=session.agent.client,
+                page_count=page_count,
+                template_id=template_id,
+            )
+            self._send_json({"ok": True, "task_id": task_id, "status": "pending"})
+            return
+
+        if path.startswith("/api/office/ppt/cancel/") and method == "POST":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            task_id = urllib.parse.unquote(path[len("/api/office/ppt/cancel/"):])
+            from ..office.ppt import cancel_task
+            result = cancel_task(task_id)
+            status = HTTPStatus.OK if result.get("ok") else (
+                HTTPStatus.NOT_FOUND if "不存在" in str(result.get("error")) else HTTPStatus.CONFLICT)
+            self._send_json(result, status=status)
+            return
+
+        if path.startswith("/api/office/ppt/task/") and method == "GET":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            task_id = urllib.parse.unquote(path[len("/api/office/ppt/task/"):])
+            from ..office.ppt import get_task
+            task = get_task(task_id)
+            if task is None:
+                self._send_json({"error": "任务不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            # elapsed 供前端显示已耗时
+            task["elapsed"] = round(time.time() - task.get("created", time.time()), 1)
+            self._send_json({"ok": True, "task": task})
+            return
+
+        if path.startswith("/api/office/ppt/download/") and method == "GET":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            project_id = urllib.parse.unquote(path[len("/api/office/ppt/download/"):])
+            # 防路径穿越：只允许项目目录名（不含分隔符）
+            if not project_id or project_id in (".", "..") or "/" in project_id or "\\" in project_id:
+                self._send_json({"error": "非法项目 ID"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            projects_base = Path(session.config.workspace) / ".vibe" / "ppt-projects"
+            project_path = projects_base / project_id
+            if not project_path.is_dir():
+                self._send_json({"error": "项目不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            exports = list((project_path / "exports").glob("*.pptx"))
+            if not exports:
+                self._send_json({"error": "未找到 PPTX 文件"}, status=HTTPStatus.NOT_FOUND)
+                return
+            pptx_path = max(exports, key=lambda p: p.stat().st_mtime)
+            self._send_file(pptx_path, "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+            return
+
+        if path == "/api/office/ppt/projects" and method == "GET":
+            if not session.config.office_ppt_enabled:
+                raise ValueError("PPT 技能未启用（设置 VIBE_PPT=1 后重启内核）")
+            from ..office.ppt import list_projects
+            self._send_json({"ok": True, "projects": list_projects(Path(session.config.workspace))})
+            return
+
+        # ---- 公文排版（P1.5）：Word-Formatter-Pro sidecar，秒级同步 ----------
+        if path == "/api/office/docformat/format" and method == "POST":
+            if not session.config.office_docformat_enabled:
+                raise ValueError("公文排版技能未启用（设置 VIBE_DOCFORMAT=1 后重启内核）")
+            body = self._read_json_body()
+            from ..office.docformat import format_text
+            result = format_text(
+                Path(session.config.workspace),
+                str(body.get("text", "")),
+                str(body.get("title", "")),
+                options=body.get("options") if isinstance(body.get("options"), dict) else None,
+            )
+            self._send_json(result)
+            return
+
+        if path == "/api/office/docformat/upload-format" and method == "POST":
+            if not session.config.office_docformat_enabled:
+                raise ValueError("公文排版技能未启用（设置 VIBE_DOCFORMAT=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.docformat import format_document
+            result = format_document(
+                Path(session.config.workspace), name, data,
+                options=query.get("options", [""])[0] and json.loads(query["options"][0]) or None,
+            )
+            self._send_json(result)
+            return
+
+        if path == "/api/office/docformat/history" and method == "GET":
+            if not session.config.office_docformat_enabled:
+                raise ValueError("公文排版技能未启用（设置 VIBE_DOCFORMAT=1 后重启内核）")
+            from ..office.docformat import list_outputs
+            self._send_json({"ok": True, "docs": list_outputs(Path(session.config.workspace))})
+            return
+
+        if path.startswith("/api/office/docformat/download/") and method == "GET":
+            if not session.config.office_docformat_enabled:
+                raise ValueError("公文排版技能未启用（设置 VIBE_DOCFORMAT=1 后重启内核）")
+            doc_id = urllib.parse.unquote(path[len("/api/office/docformat/download/"):])
+            from ..office.docformat import get_output
+            doc_path = get_output(Path(session.config.workspace), doc_id)
+            if doc_path is None:
+                self._send_json({"error": "文档不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(doc_path, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            return
+
+        # ---- 文档转换（P1.6）：PDF/图片 → docx，sidecar 子进程 ----------------
+        if path == "/api/office/convert/upload" and method == "POST":
+            if not session.config.office_convert_enabled:
+                raise ValueError("文档转换技能未启用（设置 VIBE_CONVERT=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            mode = query.get("mode", ["auto"])[0]
+            if mode not in ("auto", "direct", "ocr"):
+                mode = "auto"
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.convert import convert_to_docx
+            self._send_json(convert_to_docx(
+                Path(session.config.workspace), name, data, mode=mode))
+            return
+
+        if path == "/api/office/convert/history" and method == "GET":
+            if not session.config.office_convert_enabled:
+                raise ValueError("文档转换技能未启用（设置 VIBE_CONVERT=1 后重启内核）")
+            from ..office.convert import list_outputs
+            self._send_json({"ok": True, "docs": list_outputs(Path(session.config.workspace))})
+            return
+
+        if path.startswith("/api/office/convert/download/") and method == "GET":
+            if not session.config.office_convert_enabled:
+                raise ValueError("文档转换技能未启用（设置 VIBE_CONVERT=1 后重启内核）")
+            doc_id = urllib.parse.unquote(path[len("/api/office/convert/download/"):])
+            from ..office.convert import get_output
+            doc_path = get_output(Path(session.config.workspace), doc_id)
+            if doc_path is None:
+                self._send_json({"error": "文档不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(doc_path, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            return
+
+        # ---- 会议纪要（P2）：音频上传 → 转写 → LLM 纪要 → 导出 ----------------
+        if path == "/api/office/meeting/upload-audio" and method == "POST":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.meeting import save_audio_upload
+            self._send_json(save_audio_upload(Path(session.config.workspace), name, data))
+            return
+
+        if path == "/api/office/meeting/transcribe" and method == "POST":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            body = self._read_json_body()
+            audio_id = str(body.get("audio_id", "")).strip()
+            if not audio_id:
+                self._send_json({"ok": False, "error": "audio_id 不能为空"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            from ..office.meeting import start_transcribe_task, has_running_task
+            if has_running_task():
+                self._send_json(
+                    {"ok": False, "error": "已有转写任务在运行，请等待完成后再提交"},
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
+            task_id = start_transcribe_task(
+                Path(session.config.workspace), audio_id,
+                diarize=bool(body.get("diarize")),
+            )
+            self._send_json({"ok": True, "task_id": task_id, "status": "pending"})
+            return
+
+        if path.startswith("/api/office/meeting/task/") and method == "GET":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            task_id = urllib.parse.unquote(path[len("/api/office/meeting/task/"):])
+            from ..office.meeting import get_task
+            task = get_task(task_id)
+            if task is None:
+                self._send_json({"error": "任务不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            task["elapsed"] = round(time.time() - task.get("created", time.time()), 1)
+            self._send_json({"ok": True, "task": task})
+            return
+
+        if path == "/api/office/meeting/generate-summary" and method == "POST":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            body = self._read_json_body()
+            transcript_id = str(body.get("transcript_id", "")).strip()
+            if not transcript_id:
+                self._send_json({"ok": False, "error": "transcript_id 不能为空"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            from ..office.meeting import generate_summary
+            result = generate_summary(
+                Path(session.config.workspace),
+                transcript_id,
+                llm_client=session.agent.client,
+                bilingual=bool(body.get("bilingual")),
+            )
+            self._send_json(result)
+            return
+
+        if path == "/api/office/meeting/export" and method == "POST":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            body = self._read_json_body()
+            summary_id = str(body.get("summary_id", "")).strip()
+            fmt = str(body.get("format", "md")).strip().lower()
+            if not summary_id:
+                self._send_json({"ok": False, "error": "summary_id 不能为空"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            from ..office.meeting import export_summary
+            self._send_json(export_summary(Path(session.config.workspace), summary_id, fmt))
+            return
+
+        # ---- 实时字幕（P3）：loopback 采集 → 流式转写 → 轮询状态 --------------
+        if path == "/api/office/meeting/live/start" and method == "POST":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            body = self._read_json_body()
+            from ..office.livecap import start_live_caption
+            device = body.get("device")
+            self._send_json(start_live_caption(
+                Path(session.config.workspace),
+                source=str(body.get("source", "loopback")),
+                device=int(device) if device not in (None, "") else None,
+                max_seconds=int(body.get("max_seconds", 3600)),
+            ))
+            return
+
+        if path.startswith("/api/office/meeting/live/state/") and method == "GET":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            session_id = urllib.parse.unquote(path[len("/api/office/meeting/live/state/"):])
+            from ..office.livecap import get_live_state
+            result = get_live_state(Path(session.config.workspace), session_id)
+            if not result.get("ok"):
+                self._send_json({"error": result.get("error", "会话不存在")},
+                                status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/office/meeting/live/stop" and method == "POST":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            body = self._read_json_body()
+            session_id = str(body.get("session_id", "")).strip()
+            from ..office.livecap import stop_live_caption
+            self._send_json(stop_live_caption(Path(session.config.workspace), session_id))
+            return
+
+        if path.startswith("/api/office/meeting/transcript/") and method == "GET":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            transcript_id = urllib.parse.unquote(path[len("/api/office/meeting/transcript/"):])
+            from ..office.meeting import get_transcript
+            t_path = get_transcript(Path(session.config.workspace), transcript_id)
+            if t_path is None:
+                self._send_json({"error": "转写结果不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(t_path, "application/json")
+            return
+
+        if path.startswith("/api/office/meeting/summary/") and method == "GET":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            summary_id = urllib.parse.unquote(path[len("/api/office/meeting/summary/"):])
+            from ..office.meeting import get_summary
+            s_path = get_summary(Path(session.config.workspace), summary_id)
+            if s_path is None:
+                self._send_json({"error": "纪要不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(s_path, "text/markdown; charset=utf-8")
+            return
+
+        if path.startswith("/api/office/meeting/download/") and method == "GET":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            output_id = urllib.parse.unquote(path[len("/api/office/meeting/download/"):])
+            # 从 output_id 解析格式：<summary_id>_<format>
+            fmt = "md"
+            for f in ("md", "docx", "srt"):
+                if output_id.endswith(f"_{f}"):
+                    fmt = f
+                    break
+            from ..office.meeting import get_output
+            out_path = get_output(Path(session.config.workspace), output_id, fmt)
+            if out_path is None:
+                self._send_json({"error": "导出文件不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            mime = {
+                "md": "text/markdown; charset=utf-8",
+                "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "srt": "application/x-subrip; charset=utf-8",
+            }[fmt]
+            self._send_file(out_path, mime)
+            return
+
+        if path == "/api/office/meeting/history" and method == "GET":
+            if not session.config.office_meeting_enabled:
+                raise ValueError("会议纪要技能未启用（设置 VIBE_MEETING=1 后重启内核）")
+            from ..office.meeting import list_outputs
+            self._send_json({"ok": True, "docs": list_outputs(Path(session.config.workspace))})
+            return
+
+        # ---- 军标排版（P2 钩子①）：GJB 规则 + 密级标识，sidecar 子进程 ----------
+        if path == "/api/office/gjb/format" and method == "POST":
+            if not session.config.office_gjb_enabled:
+                raise ValueError("军标排版技能未启用（设置 VIBE_GJB=1 后重启内核）")
+            body = self._read_json_body()
+            from ..office.gjb import format_text
+            result = format_text(
+                Path(session.config.workspace),
+                str(body.get("text", "")),
+                str(body.get("title", "")),
+                options=body.get("options") if isinstance(body.get("options"), dict) else None,
+            )
+            self._send_json(result)
+            return
+
+        if path == "/api/office/gjb/upload-format" and method == "POST":
+            if not session.config.office_gjb_enabled:
+                raise ValueError("军标排版技能未启用（设置 VIBE_GJB=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            options = None
+            if query.get("options", [""])[0]:
+                try:
+                    options = json.loads(query["options"][0])
+                except json.JSONDecodeError:
+                    options = None
+            from ..office.gjb import format_document
+            self._send_json(format_document(
+                Path(session.config.workspace), name, data, options=options))
+            return
+
+        if path == "/api/office/gjb/history" and method == "GET":
+            if not session.config.office_gjb_enabled:
+                raise ValueError("军标排版技能未启用（设置 VIBE_GJB=1 后重启内核）")
+            from ..office.gjb import list_outputs
+            self._send_json({"ok": True, "docs": list_outputs(Path(session.config.workspace))})
+            return
+
+        if path.startswith("/api/office/gjb/download/") and method == "GET":
+            if not session.config.office_gjb_enabled:
+                raise ValueError("军标排版技能未启用（设置 VIBE_GJB=1 后重启内核）")
+            doc_id = urllib.parse.unquote(path[len("/api/office/gjb/download/"):])
+            from ..office.gjb import get_output
+            doc_path = get_output(Path(session.config.workspace), doc_id)
+            if doc_path is None:
+                self._send_json({"error": "文档不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(doc_path, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            return
+
+        # ---- 涉密审查（P2 钩子②）：规则引擎 + LLM 语义双通道 -------------------
+        if path == "/api/office/secret/scan" and method == "POST":
+            if not session.config.office_secret_enabled:
+                raise ValueError("涉密审查技能未启用（设置 VIBE_SECRET=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            use_llm = query.get("llm", ["1"])[0] != "0"
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.secret import scan
+            self._send_json(scan(
+                Path(session.config.workspace), name, data,
+                use_llm=use_llm, llm_client=session.agent.client))
+            return
+
+        if path == "/api/office/secret/history" and method == "GET":
+            if not session.config.office_secret_enabled:
+                raise ValueError("涉密审查技能未启用（设置 VIBE_SECRET=1 后重启内核）")
+            from ..office.secret import list_reports
+            self._send_json({"ok": True, "docs": list_reports(Path(session.config.workspace))})
+            return
+
+        if path.startswith("/api/office/secret/download/") and method == "GET":
+            if not session.config.office_secret_enabled:
+                raise ValueError("涉密审查技能未启用（设置 VIBE_SECRET=1 后重启内核）")
+            report_id = urllib.parse.unquote(path[len("/api/office/secret/download/"):])
+            from ..office.secret import get_report
+            r_path = get_report(Path(session.config.workspace), report_id)
+            if r_path is None:
+                self._send_json({"error": "报告不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(r_path, "text/markdown; charset=utf-8")
+            return
+
+        # ---- AI 出题（P2 钩子③）：资料 → LLM 试题 → Word 试卷 ------------------
+        if path == "/api/office/quiz/generate" and method == "POST":
+            if not session.config.office_quiz_enabled:
+                raise ValueError("AI 出题技能未启用（设置 VIBE_QUIZ=1 后重启内核）")
+            body = self._read_json_body()
+            from ..office.quiz import generate
+            self._send_json(generate(
+                Path(session.config.workspace),
+                str(body.get("text", "")),
+                title=str(body.get("title", "")),
+                counts=body.get("counts") if isinstance(body.get("counts"), dict) else None,
+                llm_client=session.agent.client,
+            ))
+            return
+
+        if path == "/api/office/quiz/upload-generate" and method == "POST":
+            if not session.config.office_quiz_enabled:
+                raise ValueError("AI 出题技能未启用（设置 VIBE_QUIZ=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            counts = None
+            if query.get("counts", [""])[0]:
+                try:
+                    counts = json.loads(query["counts"][0])
+                except json.JSONDecodeError:
+                    counts = None
+            from ..office.secret import extract_text
+            from ..office.quiz import generate
+            extracted = extract_text(name, data)
+            if not extracted.get("ok"):
+                self._send_json(extracted)
+                return
+            self._send_json(generate(
+                Path(session.config.workspace), extracted["text"],
+                title=Path(name).stem, counts=counts,
+                llm_client=session.agent.client))
+            return
+
+        if path == "/api/office/quiz/history" and method == "GET":
+            if not session.config.office_quiz_enabled:
+                raise ValueError("AI 出题技能未启用（设置 VIBE_QUIZ=1 后重启内核）")
+            from ..office.quiz import list_papers
+            self._send_json({"ok": True, "docs": list_papers(Path(session.config.workspace))})
+            return
+
+        if path.startswith("/api/office/quiz/download/") and method == "GET":
+            if not session.config.office_quiz_enabled:
+                raise ValueError("AI 出题技能未启用（设置 VIBE_QUIZ=1 后重启内核）")
+            quiz_id = urllib.parse.unquote(path[len("/api/office/quiz/download/"):])
+            from ..office.quiz import get_docx
+            q_path = get_docx(Path(session.config.workspace), quiz_id)
+            if q_path is None:
+                self._send_json({"error": "试卷不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(q_path, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            return
+
+        if path.startswith("/api/office/quiz/md/") and method == "GET":
+            if not session.config.office_quiz_enabled:
+                raise ValueError("AI 出题技能未启用（设置 VIBE_QUIZ=1 后重启内核）")
+            quiz_id = urllib.parse.unquote(path[len("/api/office/quiz/md/"):])
+            from ..office.quiz import get_md
+            m_path = get_md(Path(session.config.workspace), quiz_id)
+            if m_path is None:
+                self._send_json({"error": "试卷不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(m_path, "text/markdown; charset=utf-8")
+            return
+
+        # ---- 文档纠错（P3）：上传文稿 → LLM 分段审校 → 报告 + 修订稿 ----------
+        if path == "/api/office/proof/run" and method == "POST":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            name = urllib.parse.unquote(query.get("name", [""])[0])
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self._send_json({"ok": False, "error": "空请求体"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            data = self.rfile.read(length)
+            from ..office.proof import proof_document
+            self._send_json(proof_document(
+                Path(session.config.workspace), name, data,
+                llm_client=session.agent.client))
+            return
+
+        if path == "/api/office/proof/history" and method == "GET":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            from ..office.proof import list_reports
+            self._send_json({"ok": True, "docs": list_reports(Path(session.config.workspace))})
+            return
+
+        if path.startswith("/api/office/proof/download/") and method == "GET":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            out_id = urllib.parse.unquote(path[len("/api/office/proof/download/"):])
+            from ..office.proof import get_output
+            out_path = get_output(Path(session.config.workspace), out_id)
+            if out_path is None:
+                self._send_json({"error": "文件不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            mime = ("application/x-ndjson; charset=utf-8"
+                    if out_path.suffix == ".jsonl" else "text/markdown; charset=utf-8")
+            self._send_file(out_path, mime)
+            return
+
+        # ---- 文档纠错标注闭环：待确认 → 标注 → 生成规则/白名单（P3+） -------
+        if path == "/api/office/proof/pending" and method == "GET":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            from ..office.proof_eval import list_pending
+            self._send_json(list_pending(Path(session.config.workspace)))
+            return
+
+        if path == "/api/office/proof/label" and method == "POST":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+            key = str(body.get("key") or "").strip()
+            if not key:
+                raise ValueError("缺少 key")
+            raw_label = body.get("label")
+            label = None if raw_label is None else bool(raw_label)
+            from ..office.proof_eval import label_item
+            self._send_json(label_item(
+                Path(session.config.workspace), key, label,
+                quote=str(body.get("quote") or ""),
+                suggestion=str(body.get("suggestion") or ""),
+                type_=str(body.get("type") or ""),
+                domain=str(body.get("domain") or ""),
+            ))
+            return
+
+        if path == "/api/office/proof/rules/build" and method == "POST":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            from ..office.proof_eval import build_rules
+            self._send_json(build_rules(Path(session.config.workspace)))
+            return
+
+        if path == "/api/office/proof/rules" and method == "GET":
+            if not session.config.office_proof_enabled:
+                raise ValueError("文档纠错技能未启用（设置 VIBE_PROOF=1 后重启内核）")
+            from ..office.proof_eval import get_rule_file
+            name = urllib.parse.unquote(query.get("name", ["rules.md"])[0])
+            f = get_rule_file(Path(session.config.workspace), name)
+            if f is None:
+                self._send_json({"error": "规则文件不存在"}, status=HTTPStatus.NOT_FOUND)
+                return
+            mime = ("text/markdown; charset=utf-8" if f.suffix == ".md"
+                    else "application/json; charset=utf-8")
+            self._send_file(f, mime)
+            return
+
+        # SSE 一次性 ticket（M35-H2）：EventSource 无法自定义请求头，所以先经
+        # 受 header 保护的 POST 换票，再用 ?ticket= 连接事件流。ticket 短命、
+        # 单次、且只对 /api/events 生效。
+        if path == "/api/events/ticket" and method == "POST":
+            ticket, ttl = ctx.guard.issue_sse_ticket()
+            self._send_json({"ticket": ticket, "ttl": ttl})
             return
 
         if path == "/api/events":
@@ -943,6 +1886,15 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
             return
 
+        # ---- 快速打开（M25）：只读；只列本机工作区相对路径 -----------------
+        if path == "/api/quick-open" and method == "GET":
+            text = (query.get("query") or [""])[0]
+            try:
+                self._send_json(session.quick_open(text))
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
         if path == "/api/file":
             rel = (query.get("path") or [""])[0]
             try:
@@ -951,8 +1903,49 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
             return
 
+        # ---- 全局搜索（M23）：只读；结果按文件分组 -------------------------
+        if path == "/api/search" and method == "GET":
+            def _flag(name: str) -> bool:
+                raw = (query.get(name) or ["0"])[0].strip().lower()
+                return raw in ("1", "true", "yes")
+
+            try:
+                self._send_json(
+                    session.search_text(
+                        (query.get("q") or [""])[0],
+                        glob=(query.get("glob") or [""])[0],
+                        regex=_flag("regex"),
+                        case_sensitive=_flag("case"),
+                        context=(query.get("context") or [""])[0] or None,
+                        limit=(query.get("limit") or [""])[0] or None,
+                    )
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except RemoteError as exc:
+                # 远端工作区透明换臂（M24）：清理/链路错误按既有远端映射回。
+                self._send_json({"error": str(exc)}, status=_remote_error_status(exc))
+            return
+
         if path == "/api/diffs":
             self._send_json({"changes": session.diffs()})
+            return
+
+        # ---- 本地代码审查（M35-E / R2）：只读缓存视图，不触发检查 -------------
+        # 与界面同一道门：VIBE_REVIEW=0 时三个端点一律 403，不留半开状态。
+        if path == "/api/review" and method == "GET":
+            if not session.agent.config.review_enabled:
+                self._send_json(
+                    {"error": "代码审查未启用（设置 VIBE_REVIEW=1 开启）"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
+            try:
+                self._send_json(
+                    session.review_state((query.get("source") or ["session"])[0])
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
         # ---- 索引健康度（J/P1-9）：只读；watch 关时不建索引，如实回 0 --------
@@ -1014,9 +2007,125 @@ class VibeHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/git/conflict" and method == "GET":
+            raw_path = (query.get("path") or [""])[0]
+            try:
+                self._send_json(session.git_conflict_detail(raw_path))
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/git/log" and method == "GET":
+            raw_limit = (query.get("limit") or [""])[0]
+            raw_skip = (query.get("skip") or ["0"])[0]
+            raw_ref = (query.get("ref") or ["HEAD"])[0]
+            raw_path = (query.get("path") or [""])[0]
+            try:
+                self._send_json(
+                    session.git_history(
+                        raw_limit or None, raw_skip, raw_path or None, raw_ref
+                    )
+                )
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/git/show" and method == "GET":
+            raw_ref = (query.get("ref") or ["HEAD"])[0]
+            try:
+                result = session.git_show(raw_ref)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if result.get("available") and not result.get("ok"):
+                self._send_json(
+                    {"error": result.get("reason") or "提交不存在", **result},
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/git/blame" and method == "GET":
+            raw_path = (query.get("path") or [""])[0]
+            raw_ref = (query.get("ref") or ["HEAD"])[0]
+            try:
+                self._send_json(session.git_blame(raw_path, raw_ref))
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/git/file-log" and method == "GET":
+            raw_path = (query.get("path") or [""])[0]
+            raw_limit = (query.get("limit") or [""])[0]
+            raw_skip = (query.get("skip") or ["0"])[0]
+            raw_ref = (query.get("ref") or ["HEAD"])[0]
+            try:
+                self._send_json(
+                    session.git_file_history(
+                        raw_path, raw_limit or None, raw_skip, raw_ref
+                    )
+                )
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/git/compare" and method == "GET":
+            raw_base = (query.get("base") or [""])[0]
+            raw_head = (query.get("head") or [""])[0]
+            try:
+                result = session.git_compare(raw_base, raw_head)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if result.get("available") and not result.get("ok"):
+                self._send_json(
+                    {"error": result.get("reason") or "修订不存在", **result},
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/git/graph" and method == "GET":
+            raw_limit = (query.get("limit") or [""])[0]
+            raw_ref = (query.get("ref") or ["HEAD"])[0]
+            try:
+                self._send_json(session.git_graph(raw_limit or None, raw_ref))
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
         # ---- 上下文引用（P0-A）：`@` 候选列表 ----------------------------
         if path == "/api/refs" and method == "GET":
             self._handle_refs(query)
+            return
+
+        # ---- 终端快照（M35-E2）：界面把选中的终端输出推上来换 token ------
+        if path == "/api/refs/term-snapshot" and method == "POST":
+            if not session.agent.config.context_refs_extended:
+                self._send_json(
+                    {"error": "上下文源扩展未启用（VIBE_REFS_EXTENDED=0）"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            body = self._read_json()
+            try:
+                result = session.term_snapshot_put(
+                    str(body.get("termId") or ""), str(body.get("data") or "")
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
             return
 
         if path == "/api/audit":
@@ -1043,6 +2152,11 @@ class VibeHandler(BaseHTTPRequestHandler):
         # `VIBE_MULTI_AGENT=0`（默认）时门面一律 fail-closed（400），且界面不渲染
         # 对应页签 —— 与未实现前逐字节一致。档案是**用户本人**维护的配置
         #（ADR-011 同口径），写盘前校验，坏档案拒收且不落盘。
+        # ---- 外部发言后端连接（M34-B）：与档案共用同一道多智能体门 ---------
+        if path == "/api/agent-backends" or path.startswith("/api/agent-backends/"):
+            self._handle_agent_backends(method, path)
+            return
+
         if path == "/api/agents" or path.startswith("/api/agents/"):
             self._handle_agents(method, path)
             return
@@ -1051,7 +2165,7 @@ class VibeHandler(BaseHTTPRequestHandler):
         # 与档案共用 `VIBE_MULTI_AGENT` 同一道门：关闭时 endpoint 一律 400，
         # 事件、工具与端点与未实现前逐字节一致（fail-closed）。
         if path == "/api/collaborations" or path.startswith("/api/collaborations/"):
-            self._handle_collaborations(method, path)
+            self._handle_collaborations(method, path, query)
             return
 
         if path == "/api/discussions" or path.startswith("/api/discussions/"):
@@ -1097,6 +2211,37 @@ class VibeHandler(BaseHTTPRequestHandler):
             self._send_json(session.term_list())
             return
 
+        # ---- 调试器（M17 / ADR-044）-----------------------------------------
+        # `VIBE_DEBUG=0`（默认）时门面一律 fail-closed（400），且界面不渲染面板
+        # —— 与未实现前逐字节一致（无端点暴露、无子进程、无新事件）。
+        # 这是**用户本人动作**（ADR-011），不进审批漏斗；变量值与源码只走
+        # 本机端点响应，**不进事件与审计**（ADR-006）。
+        if path == "/api/debug" or path.startswith("/api/debug/"):
+            self._handle_debug(method, path, query)
+            return
+
+        # ---- 扩展目录（M17 / ADR-045）---------------------------------------
+        # `VIBE_EXTENSIONS=0`（默认）时 fail-closed（400），界面不渲染页签。
+        # 安装 / 启停 / 移除复用 MCP 配置通道；`VIBE_MCP=0` 时目录可看、
+        # 写入拒绝（fail-closed，不静默降级）。
+        if path == "/api/extensions" or path.startswith("/api/extensions/"):
+            self._handle_extensions(method, path)
+            return
+
+        # ---- 本地分发（M35-C）-----------------------------------------------
+        # `VIBE_DISTRIBUTION=0`（默认）时 fail-closed（400），界面不渲染页签；
+        # 关着时不导入分发模块、不读写包、不记新事件。
+        if path == "/api/distribution" or path.startswith("/api/distribution/"):
+            self._handle_distribution(method, path)
+            return
+
+        # ---- Spec 驱动开发（M35-D）------------------------------------------
+        # `VIBE_SPEC=0`（默认）时 fail-closed（400）；关着时不导入 spec 包、
+        # 不读写台账、不产生报告。
+        if path == "/api/spec" or path.startswith("/api/spec/"):
+            self._handle_spec(method, path)
+            return
+
         if path == "/api/lsp/diagnostics" and method == "GET":
             rel = (query.get("path") or [""])[0]
             if not rel.strip():
@@ -1112,7 +2257,17 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json(result)
             return
 
-        if path == "/api/lsp/definition" and method == "GET":
+        if path in (
+            "/api/lsp/definition",
+            "/api/lsp/implementation",
+            "/api/lsp/type-definition",
+            # M26 阅读辅助：同一套参数校验与错误面，只多三种只读查询
+            "/api/lsp/hover",
+            "/api/lsp/signature",
+            "/api/lsp/highlight",
+            # M28 符号补全：同一套参数校验，多一个单字符 trigger
+            "/api/lsp/completion",
+        ) and method == "GET":
             rel = (query.get("path") or [""])[0]
             if not rel.strip():
                 self._send_json({"error": "缺少 path 参数"}, status=HTTPStatus.BAD_REQUEST)
@@ -1124,7 +2279,93 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "line/char 必须是整数"}, status=HTTPStatus.BAD_REQUEST)
                 return
             try:
-                result = session.lsp_definition(rel, line, char)
+                if path == "/api/lsp/implementation":
+                    result = session.lsp_implementation(rel, line, char)
+                elif path == "/api/lsp/type-definition":
+                    result = session.lsp_type_definition(rel, line, char)
+                elif path == "/api/lsp/hover":
+                    result = session.lsp_hover(rel, line, char)
+                elif path == "/api/lsp/signature":
+                    result = session.lsp_signature(rel, line, char)
+                elif path == "/api/lsp/highlight":
+                    result = session.lsp_highlight(rel, line, char)
+                elif path == "/api/lsp/completion":
+                    trigger = (query.get("trigger") or [""])[0]
+                    if len(trigger) != 1 or trigger.isspace():
+                        trigger = ""
+                    result = session.lsp_completion(rel, line, char, trigger)
+                else:
+                    result = session.lsp_definition(rel, line, char)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 全仓符号（M25）：只读；LSP 不支持时本机降级为有界扫描 ---------
+        if path == "/api/lsp/workspace-symbols" and method == "GET":
+            rel = (query.get("path") or [""])[0]
+            if not rel.strip():
+                self._send_json({"error": "缺少 path 参数"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            text = (query.get("query") or [""])[0]
+            try:
+                result = session.lsp_workspace_symbols(rel, text)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 代码智能（M19 / ADR-048）：只读查询 ---------------------------
+        # 与 definition 同一错误面：缺参 400、越界 403、不可用照常 200 +
+        # available=false（「没装语言服务器」是正常状态，不是服务端故障）。
+        if path in (
+            "/api/lsp/references",
+            "/api/lsp/symbols",
+            "/api/lsp/calls",
+            "/api/lsp/impact",
+            "/api/lsp/actions",
+        ) and method == "GET":
+            rel = (query.get("path") or [""])[0]
+            if not rel.strip():
+                self._send_json({"error": "缺少 path 参数"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if path == "/api/lsp/symbols":
+                try:
+                    result = session.lsp_symbols(rel)
+                except SandboxViolation as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                else:
+                    self._send_json(result)
+                return
+            try:
+                line = int((query.get("line") or ["0"])[0])
+                char = int((query.get("char") or ["0"])[0])
+                raw_depth = (query.get("depth") or [""])[0]
+                depth = int(raw_depth) if str(raw_depth).strip() else None
+            except ValueError:
+                self._send_json(
+                    {"error": "line/char/depth 必须是整数"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            try:
+                if path == "/api/lsp/references":
+                    result = session.lsp_references(rel, line, char)
+                elif path == "/api/lsp/calls":
+                    direction = (query.get("direction") or ["in"])[0]
+                    result = session.lsp_calls(rel, line, char, direction, depth)
+                elif path == "/api/lsp/impact":
+                    result = session.lsp_impact(rel, line, char, depth)
+                else:
+                    result = session.lsp_actions(rel, line, char)
             except SandboxViolation as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
             except ValueError as exc:
@@ -1182,6 +2423,131 @@ class VibeHandler(BaseHTTPRequestHandler):
             self._send_json(session.preview_tunnels())
             return
 
+        # ---- 跨会话记忆（P2-15）：用户级记忆库的读 / 增 / 改 / 删 ------------------
+        # 读写都是「用户本人动作」（ADR-011 同范式）：不走审批浮层、不写工作区源码，
+        # 只记审计（只记 scope/长度/指纹，ADR-006）。模型侧写入仍必须走 `remember`
+        # 工具的审批闸门（Risk.REVIEW）—— 两条路径分开，界面这里绝不代表模型自动学习。
+        # 注意：这里必须在下面的 `method != "POST"` 兜底之前 —— 否则 GET 永远到不了。
+        if path == "/api/memories" and method == "GET":
+            scope = (query.get("scope") or [""])[0]
+            self._send_json(session.list_memories(scope))
+            return
+
+        if path == "/api/memories" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.add_memory(
+                    str(body.get("text") or ""),
+                    body.get("tags"),
+                    str(body.get("scope") or "user"),
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/memories/delete" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.delete_memory(int(body.get("id") or 0))
+            except (ValueError, TypeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # 记忆编辑与自动写入开关（M35-E4）：同样是「用户本人动作」。
+        if path == "/api/memories/update" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.update_memory(
+                    int(body.get("id") or 0),
+                    text=body.get("text") if "text" in body else None,
+                    tags=body.get("tags") if "tags" in body else None,
+                    scope=body.get("scope") if "scope" in body else None,
+                )
+            except (ValueError, TypeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/memories/settings" and method == "GET":
+            self._send_json(session.memory_settings())
+            return
+
+        if path == "/api/memories/settings" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.set_memory_settings(
+                    auto_write=body.get("autoWrite"),
+                    global_enabled=body.get("globalEnabled"),
+                    project_enabled=body.get("projectEnabled"),
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # Qoder 式面板：卡片概览（跨工作区聚合）+ 展开条目。
+        if path == "/api/memories/overview" and method == "GET":
+            self._send_json(session.memory_overview())
+            return
+
+        if path == "/api/memories/entries" and method == "GET":
+            raw = query.get("project")
+            try:
+                # 参数缺失 = 全局卡；传了（哪怕是空串）= 对应工作区卡。
+                key = None if raw is None else str(raw[0])
+                result = session.memory_entries(key)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 对话固化为 Skill（M36-A）：蒸馏 / 列表 / 保存 / 删除 ----
+        if path == "/api/skills" and method == "GET":
+            self._send_json(session.skill_list())
+            return
+
+        if path == "/api/skills/draft" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.skill_draft()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/skills/save" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.skill_save(
+                    str(body.get("name") or ""),
+                    str(body.get("description") or ""),
+                    str(body.get("body") or ""),
+                    overwrite=bool(body.get("overwrite")),
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/skills/delete" and method == "POST":
+            body = self._read_json()
+            try:
+                result = session.skill_delete(str(body.get("name") or ""))
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
         if method != "POST":
             self._send_json({"error": "该接口需要 POST"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
             return
@@ -1204,7 +2570,10 @@ class VibeHandler(BaseHTTPRequestHandler):
         if path == "/api/run":
             body = self._read_json()
             try:
-                refs = validate_refs(body.get("refs"))
+                refs = validate_refs(
+                    body.get("refs"),
+                    extended=session.agent.config.context_refs_extended,
+                )
                 run_id = session.submit(str(body.get("text") or ""), refs)
             except BusyError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
@@ -1212,6 +2581,32 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             else:
                 self._send_json({"runId": run_id})
+            return
+
+        # ---- 本地代码审查（M35-E / R2）：规则 / 模型判断 -----------------------
+        # 关闭时同门 403；任务执行中 409；路径越权 403；参数不合法 400。
+        # 审计复用 review.run 只记计数，意见正文不进审计（ADR-006）。
+        if path in ("/api/review/rules", "/api/review/model"):
+            if not session.agent.config.review_enabled:
+                self._send_json(
+                    {"error": "代码审查未启用（设置 VIBE_REVIEW=1 开启）"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
+            body = self._read_json()
+            try:
+                if path == "/api/review/rules":
+                    result = session.review_rules(body.get("source"), body.get("paths"))
+                else:
+                    result = session.review_model(body.get("source"), body.get("paths"))
+            except BusyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
             return
 
         if path == "/api/approval":
@@ -1280,6 +2675,32 @@ class VibeHandler(BaseHTTPRequestHandler):
                 # 页面里有什么内容不需要（那份内容在用户的 dev server 里，从不经过我们）。
                 session.agent.audit.record("preview.external", port=port, host="127.0.0.1")
                 self._send_json({"ok": True, "url": url, "port": port})
+            return
+
+        # ---- 预览反推源码（M35-E3）----------------------------------------
+        # 默认关：关闭时 400，且不进入任何文件读取 / DOM 映射逻辑。
+        if path == "/api/preview/resolve" and method == "POST":
+            if not getattr(session.config, "preview_source_map", False):
+                self._read_json()
+                self._send_json(
+                    {"error": "预览反推源码未启用（VIBE_PREVIEW_SOURCE_MAP=0）"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            body = self._read_json()
+            try:
+                result = session.preview_resolve(
+                    str(body.get("path") or ""),
+                    data_source=str(body.get("dataSource") or ""),
+                    element_id=str(body.get("elementId") or ""),
+                    selector=str(body.get("selector") or ""),
+                )
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
             return
 
         # ---- 远端预览转发（P3 / ADR-040）----------------------------------
@@ -1398,6 +2819,19 @@ class VibeHandler(BaseHTTPRequestHandler):
             self._handle_model_test(session, body)
             return
 
+        # ---- 办公生态连接器（M35-F）：发一条测试通知 ------------------------
+        # 门控关闭时端点整体 400（与其它阶段同口径），不进发送层、不发网络请求。
+        if path == "/api/connector/test":
+            self._read_json()
+            if not session.agent.config.connector_enabled:
+                self._send_json(
+                    {"error": "连接器未启用（VIBE_CONNECTOR=0）"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            self._send_json(session.connector_test())
+            return
+
         if path == "/api/reset":
             self._read_json()
             try:
@@ -1434,6 +2868,23 @@ class VibeHandler(BaseHTTPRequestHandler):
         if path == "/api/git/discard":
             body = self._read_json()
             self._handle_git_write(session, lambda: session.git_discard(body.get("paths")))
+            return
+
+        if path == "/api/git/conflict/resolve":
+            body = self._read_json()
+            self._handle_git_write(
+                session,
+                lambda: session.git_conflict_resolve(
+                    body.get("path"), body.get("choices")
+                ),
+            )
+            return
+
+        if path == "/api/git/conflict/stage":
+            body = self._read_json()
+            self._handle_git_write(
+                session, lambda: session.git_conflict_stage(body.get("path"))
+            )
             return
 
         if path == "/api/git/commit":
@@ -1480,6 +2931,7 @@ class VibeHandler(BaseHTTPRequestHandler):
                     str(body.get("prefix") or ""),
                     str(body.get("suffix") or ""),
                     limit,
+                    block=bool(body.get("block")),
                 )
             except SandboxViolation as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
@@ -1568,6 +3020,92 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json(result)
             return
 
+        # ---- 资源管理器：新建 / 删除（用户本人动作，ADR-011） ---------------
+        if path == "/api/fs/create":
+            body = self._read_json()
+            rel = str(body.get("path") or "").strip()
+            if not rel:
+                self._send_json({"error": "缺少 path 参数"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                result = session.fs_create(rel, str(body.get("kind") or "file"))
+            except BusyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except (ValueError, OSError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/fs/delete":
+            body = self._read_json()
+            rel = str(body.get("path") or "").strip()
+            if not rel:
+                self._send_json({"error": "缺少 path 参数"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                result = session.fs_delete(rel)
+            except BusyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except (ValueError, OSError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 全局搜索替换（M23）：预览只读；应用重算 + 单事务落盘 ----------
+        if path == "/api/search/replace/preview":
+            body = self._read_json()
+            try:
+                result = session.search_replace_preview(
+                    str(body.get("query") or ""),
+                    str(body.get("replacement") or ""),
+                    body.get("files") or [],
+                    bool(body.get("regex")),
+                    bool(body.get("case")),
+                )
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except RemoteError as exc:
+                self._send_json({"error": str(exc)}, status=_remote_error_status(exc))
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/search/replace":
+            body = self._read_json()
+            try:
+                result = session.search_replace_apply(
+                    str(body.get("query") or ""),
+                    str(body.get("replacement") or ""),
+                    body.get("files") or [],
+                    body.get("expectedHits") or {},
+                    bool(body.get("regex")),
+                    bool(body.get("case")),
+                )
+            except BusyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except StaleFileError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except RemoteError as exc:
+                self._send_json({"error": str(exc)}, status=_remote_error_status(exc))
+            except AgentError as exc:
+                # 远端只读连接（allow_write=off）属请求侧约束，按 400 回。
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
         # ---- 语言服务器（E）：重命名预览 / 应用 ----------------------------
         # 与编辑面同一范式：预览不落盘、返回 token；应用按 token 取服务端缓存。
         if path == "/api/lsp/rename/preview":
@@ -1599,6 +3137,105 @@ class VibeHandler(BaseHTTPRequestHandler):
                 return
             try:
                 result = session.lsp_rename_apply(token)
+            except BusyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except StaleFileError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 代码智能（M19 / ADR-048）：代码操作预览与应用 -------------------
+        # 预览只算 diff、不落盘；应用只凭 token 取服务端缓存。
+        # 安全边界在 session：只接受带 edit 的操作，服务端 command 一律不执行。
+        if path == "/api/lsp/actions/preview":
+            body = self._read_json()
+            try:
+                line = int(body.get("line") or 0)
+                char = int(body.get("char") or 0)
+            except (TypeError, ValueError):
+                self._send_json(
+                    {"error": "line/char 必须是整数"}, status=HTTPStatus.BAD_REQUEST
+                )
+                return
+            try:
+                result = session.lsp_action_preview(
+                    str(body.get("path") or ""),
+                    line,
+                    char,
+                    str(body.get("actionId") or body.get("id") or ""),
+                )
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/lsp/actions/apply":
+            body = self._read_json()
+            try:
+                result = session.lsp_action_apply(str(body.get("token") or ""))
+            except BusyError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except StaleFileError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 补全增强（M35-E1）：附带编辑预览与应用 -------------------------
+        # 默认关：关闭时两个端点都 400，且不进入任何 LSP 重算 / 落盘路径。
+        if path == "/api/complete/edits/preview":
+            if not session.agent.config.completion_enhanced:
+                self._send_json(
+                    {"error": "补全增强未启用（VIBE_COMPLETION_ENHANCED=0）"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            body = self._read_json()
+            try:
+                line = int(body.get("line") or 0)
+                char = int(body.get("char") or 0)
+            except (TypeError, ValueError):
+                self._send_json(
+                    {"error": "line/char 必须是整数"}, status=HTTPStatus.BAD_REQUEST
+                )
+                return
+            try:
+                result = session.completion_edits_preview(
+                    str(body.get("path") or ""),
+                    line,
+                    char,
+                    str(body.get("label") or ""),
+                )
+            except SandboxViolation as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        if path == "/api/complete/edits/apply":
+            if not session.agent.config.completion_enhanced:
+                self._send_json(
+                    {"error": "补全增强未启用（VIBE_COMPLETION_ENHANCED=0）"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            body = self._read_json()
+            try:
+                result = session.completion_edits_apply(str(body.get("token") or ""))
             except BusyError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
             except StaleFileError as exc:
@@ -1720,34 +3357,6 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json(result)
             return
 
-        # ---- 跨会话记忆（P2-15）：用户级记忆库的读 / 增 / 删 ------------------
-        # 读写都是「用户本人动作」（ADR-011 同范式）：不走审批浮层、不写工作区源码，
-        # 只记审计（只记 scope/长度/指纹，ADR-006）。模型侧写入仍必须走 `remember`
-        # 工具的审批闸门（Risk.REVIEW）—— 两条路径分开，界面这里绝不代表模型自动学习。
-        if path == "/api/memories" and method == "GET":
-            self._send_json(session.list_memories())
-            return
-
-        if path == "/api/memories" and method == "POST":
-            body = self._read_json()
-            try:
-                result = session.add_memory(str(body.get("text") or ""), body.get("tags"))
-            except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            else:
-                self._send_json(result)
-            return
-
-        if path == "/api/memories/delete" and method == "POST":
-            body = self._read_json()
-            try:
-                result = session.delete_memory(int(body.get("id") or 0))
-            except (ValueError, TypeError) as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            else:
-                self._send_json(result)
-            return
-
         # ---- 计划视图（P2-12）：人工勾选一步的状态 --------------------------
         # 「用户本人动作」：不走审批浮层、不写盘，但记审计；运行中也不 409 ——
         # 它只是改内存里的一个状态，不与写盘路径争用（见 protocol.py 的边界说明）。
@@ -1828,6 +3437,22 @@ class VibeHandler(BaseHTTPRequestHandler):
                     str(body.get("name") or ""),
                     str(body.get("data") or ""),
                     str(body.get("mediaType") or ""),
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            else:
+                self._send_json(result)
+            return
+
+        # ---- 普通附件上传：落 host 侧 .vibe/uploads/，返回 file 引用 ----------
+        # 与图片同属「用户本人动作」：不走审批、不写工作区源码，只记元数据。
+        # 附件正文随后由既有 `@` 引用通道注入上下文，不新开数据通路。
+        if path == "/api/upload-file":
+            body = self._read_json(limit=_UPLOAD_MAX_BODY_BYTES)
+            try:
+                result = session.upload_file(
+                    str(body.get("name") or ""),
+                    str(body.get("data") or ""),
                 )
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -1959,7 +3584,212 @@ class VibeHandler(BaseHTTPRequestHandler):
 
         self._send_json({"error": "未知接口"}, status=HTTPStatus.NOT_FOUND)
 
-    # ------------------------------------------------------------------ 模型设置
+    # ------------------------------------------------------------------ 调试器（M17）
+    def _handle_debug(
+        self, method: str, path: str, query: dict[str, list[str]]
+    ) -> None:
+        """调试器端点（M17 / M18，ADR-044 / ADR-046 / ADR-047）：17 个。
+
+        调试是**用户本人动作**（ADR-011），不进审批漏斗；执行中（`run.*` 活跃）
+        开始调试 → 409；未启用 → 400（fail-closed）；适配器不可用 → 400 + 人话。
+        **变量值 / watch 结果 / 内存 hex / 源码正文 / 调试输出正文**只走这里的
+        响应或 `debug.output` 事件，绝不进审计（ADR-006）。
+        """
+        session = self.server.ctx.session  # type: ignore[attr-defined]
+
+        def qint(key: str, default: int = 0) -> int:
+            raw = (query.get(key) or [str(default)])[0]
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} 需为整数") from None
+
+        try:
+            if method == "GET":
+                if path == "/api/debug/state":
+                    self._send_json(session.debug_state())
+                elif path == "/api/debug/adapters":
+                    self._send_json(session.debug_adapters())
+                elif path == "/api/debug/config":
+                    self._send_json(session.debug_config_get())
+                elif path == "/api/debug/threads":
+                    self._send_json(session.debug_threads())
+                elif path == "/api/debug/stack":
+                    self._send_json(
+                        session.debug_stack(
+                            qint("threadId"), qint("start"), qint("levels", 20)
+                        )
+                    )
+                elif path == "/api/debug/scopes":
+                    self._send_json(session.debug_scopes(qint("frameId")))
+                elif path == "/api/debug/variables":
+                    self._send_json(
+                        session.debug_variables(
+                            qint("variablesReference"),
+                            qint("start"),
+                            qint("count", 100),
+                        )
+                    )
+                elif path == "/api/debug/memory":
+                    reference = (query.get("memoryReference") or [""])[0]
+                    self._send_json(
+                        session.debug_memory(
+                            reference, qint("offset"), qint("count", 256)
+                        )
+                    )
+                else:
+                    self._send_json(
+                        {"error": "未知路径"}, status=HTTPStatus.NOT_FOUND
+                    )
+                return
+
+            if method == "POST":
+                body = self._read_json()
+                if path == "/api/debug/config":
+                    result = session.debug_config_put(body)
+                elif path == "/api/debug/start":
+                    result = session.debug_start(body)
+                elif path == "/api/debug/attach":
+                    result = session.debug_attach(body)
+                elif path == "/api/debug/stop":
+                    result = session.debug_stop()
+                elif path == "/api/debug/breakpoints":
+                    result = session.debug_set_breakpoints(body)
+                elif path == "/api/debug/action":
+                    result = session.debug_action(body)
+                elif path == "/api/debug/evaluate":
+                    result = session.debug_evaluate(body)
+                elif path == "/api/debug/watch":
+                    result = session.debug_set_watch(body)
+                elif path == "/api/debug/watch/evaluate":
+                    result = session.debug_evaluate_watch(body)
+                else:
+                    self._send_json(
+                        {"error": "未知路径"}, status=HTTPStatus.NOT_FOUND
+                    )
+                    return
+                self._send_json(result)
+                return
+
+            self._send_json({"error": "未知路径"}, status=HTTPStatus.NOT_FOUND)
+        except BusyError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+    # ------------------------------------------------------------------ 扩展目录（M17）
+    def _handle_extensions(self, method: str, path: str) -> None:
+        """扩展目录端点（M17 / ADR-045）：列表 + 安装 / 移除 / 启停。
+
+        `VIBE_EXTENSIONS=0`（默认）→ 400（fail-closed）；`VIBE_MCP=0` 时目录
+        可看、写入拒绝（同样 fail-closed）。所有动作都是用户本人动作
+        （ADR-011），审计只记 `extension.change` 元数据（ADR-006）。
+        """
+        session = self.server.ctx.session  # type: ignore[attr-defined]
+        try:
+            if method == "GET" and path == "/api/extensions":
+                self._send_json(session.extensions_list())
+                return
+            if method == "POST":
+                body = self._read_json()
+                if path == "/api/extensions/install":
+                    result = session.extension_install(body)
+                elif path == "/api/extensions/remove":
+                    result = session.extension_remove(body)
+                elif path == "/api/extensions/toggle":
+                    result = session.extension_toggle(body)
+                else:
+                    self._send_json(
+                        {"error": "未知路径"}, status=HTTPStatus.NOT_FOUND
+                    )
+                    return
+                self._send_json(result)
+                return
+            self._send_json({"error": "未知路径"}, status=HTTPStatus.NOT_FOUND)
+        except BusyError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+    def _handle_distribution(self, method: str, path: str) -> None:
+        """本地分发端点（M35-C）：状态 + 导出 / 预览 / 导入 / 内网源。
+
+        默认关：所有动作一律 400，且**不导入分发模块、不记审计**（关闭态与
+        未实现前一致）。开启后仍是用户本人动作（ADR-011），审计只记
+        `distribution.export` / `distribution.import` 元数据（ADR-006）。
+        """
+        session = self.server.ctx.session  # type: ignore[attr-defined]
+        try:
+            if method == "GET" and path == "/api/distribution":
+                self._send_json(session.distribution_status())
+                return
+            if method == "POST":
+                body = self._read_json()
+                if path == "/api/distribution/export":
+                    result = session.distribution_export(body)
+                elif path == "/api/distribution/inspect":
+                    result = session.distribution_inspect(body)
+                elif path == "/api/distribution/import":
+                    result = session.distribution_import(body)
+                elif path == "/api/distribution/index":
+                    result = session.distribution_index(body)
+                elif path == "/api/distribution/install":
+                    result = session.distribution_install(body)
+                else:
+                    self._send_json(
+                        {"error": "未知路径"}, status=HTTPStatus.NOT_FOUND
+                    )
+                    return
+                self._send_json(result)
+                return
+            self._send_json({"error": "未知路径"}, status=HTTPStatus.NOT_FOUND)
+        except BusyError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+        except ValueError as exc:
+            payload: dict[str, Any] = {"error": str(exc)}
+            code = getattr(exc, "code", "")
+            if code:
+                payload["code"] = code
+            problems = getattr(exc, "problems", None)
+            if problems:
+                payload["problems"] = problems
+            self._send_json(payload, status=HTTPStatus.BAD_REQUEST)
+        except OSError as exc:
+            self._send_json(
+                {"error": f"分发文件操作失败：{exc}"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+
+    def _handle_spec(self, method: str, path: str) -> None:
+        """Spec 端点（M35-D）：状态 + 显式生成验证报告。
+
+        默认关：一律 400，且不导入 spec 模块、不读写台账。开启后验证报告
+        是用户本人动作（ADR-011），审计只记 `spec.verify` 元数据（ADR-006）。
+        """
+        session = self.server.ctx.session  # type: ignore[attr-defined]
+        if not session.config.spec_enabled:
+            self._send_json(
+                {"error": "Spec 驱动开发未启用（设 VIBE_SPEC=1）"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        try:
+            if method == "GET" and path == "/api/spec":
+                self._send_json(session.spec_status())
+                return
+            if method == "POST" and path == "/api/spec/verify":
+                body = self._read_json()
+                self._send_json(session.spec_verify(str(body.get("slug") or "")))
+                return
+            self._send_json({"error": "未知路径"}, status=HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except OSError as exc:
+            self._send_json(
+                {"error": f"spec 文件操作失败：{exc}"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+
     def _handle_tasks(self, method: str, path: str) -> None:
         """后台任务端点（M9-D）：`/api/tasks` 与 `/api/tasks/{id}[/cancel]`。
 
@@ -1984,6 +3814,23 @@ class VibeHandler(BaseHTTPRequestHandler):
             return
 
         if len(parts) >= 3 and parts[2]:  # /api/tasks/{id}[/cancel]
+            if parts[2] == "board":
+                if method != "GET":
+                    self._send_json(
+                        {"error": "不支持的方法"}, status=HTTPStatus.METHOD_NOT_ALLOWED
+                    )
+                    return
+                if not getattr(session.config, "task_board_enabled", False):
+                    self._send_json(
+                        {"error": "任务看板未启用（VIBE_TASK_BOARD=0）"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                try:
+                    self._send_json(session.task_board())
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             task_id = parts[2]
             is_cancel = len(parts) == 4 and parts[3] == "cancel"
             if is_cancel and method == "POST":
@@ -2145,14 +3992,81 @@ class VibeHandler(BaseHTTPRequestHandler):
             # 档案文件被手改坏也回 400（带文件路径的人话），不伪装成 500。
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
-    def _handle_collaborations(self, method, path):
+    def _handle_agent_backends(self, method: str, path: str) -> None:
+        """外部发言后端连接端点（M34-B）。
+
+        - `GET  /api/agent-backends`       连接清单 + 用户级命令白名单
+        - `POST /api/agent-backends`       整份保存（`{backends: [...]}`）
+        - `POST /api/agent-backends/test`  只读自检（`{id}`）
+
+        与档案同一个门：`VIBE_MULTI_AGENT=0` 时一律 400（fail-closed）。
+        """
+        session = self.server.ctx.session  # type: ignore[attr-defined]
+        parts = [p for p in path.split("/") if p]  # ["api", "agent-backends", ...]
+        try:
+            if len(parts) == 2:
+                if method == "GET":
+                    self._send_json(session.agent_backends())
+                    return
+                if method == "POST":
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        self._send_json(
+                            {"error": "请求体需为对象"}, status=HTTPStatus.BAD_REQUEST
+                        )
+                        return
+                    self._send_json(session.agent_backends_save(body))
+                    return
+                self._send_json(
+                    {"error": "方法不支持"}, status=HTTPStatus.METHOD_NOT_ALLOWED
+                )
+                return
+
+            if len(parts) == 3 and parts[2] == "test":
+                if method != "POST":
+                    self._send_json(
+                        {"error": "方法不支持"}, status=HTTPStatus.METHOD_NOT_ALLOWED
+                    )
+                    return
+                body = self._read_json()
+                self._send_json(session.agent_backend_test(body or {}))
+                return
+
+            self._send_json(
+                {"error": "未知外部后端路径"}, status=HTTPStatus.NOT_FOUND
+            )
+        except AgentError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+    def _handle_collaborations(self, method, path, query=None):
         from ..collaboration import CollaborationError
         session = self.server.ctx.session
+        query = query or {}
+
+        def one(name, default=""):
+            values = query.get(name) or []
+            return values[0] if values else default
+
         try:
             service = session.collaboration_service()
             parts = [part for part in path.split("/") if part]
             if len(parts) == 2 and method == "GET":
-                self._send_json({"projects": service.list()})
+                # 列表只回摘要（见 service.summaries）：界面 2.5s 轮询一次，
+                # 整份 body 里包含任务正文、验收结论和消息历史，没必要反复传。
+                archived = one("archived") in {"1", "true", "yes"}
+                try:
+                    limit = int(one("limit", "30"))
+                except ValueError:
+                    raise CollaborationError("limit 需为整数")
+                before = None
+                if one("before"):
+                    try:
+                        before = float(one("before"))
+                    except ValueError:
+                        raise CollaborationError("before 需为时间戳")
+                rows = service.summaries(before=before, limit=limit, archived=archived)
+                next_before = rows[-1]["updatedAt"] if len(rows) == max(1, min(100, limit)) else None
+                self._send_json({"projects": rows, "nextBefore": next_before, "archived": archived})
                 return
             if len(parts) == 2 and method == "POST":
                 body = self._read_json()
@@ -2160,23 +4074,61 @@ class VibeHandler(BaseHTTPRequestHandler):
                     raise CollaborationError("请求体必须是对象")
                 goal = body.get("goal", "")
                 tasks = body.get("tasks")
+                # 用户随消息带的 `@` 引用要一起进协作：附件（`file` 引用，来自
+                # 输入框上传）会被复制进每个任务隔离目录的 attachments/，否则
+                # 子智能体在隔离目录里只看得到空的 inputs/。
+                attachments = [
+                    ref["value"] for ref in validate_refs(
+                        body.get("refs"),
+                        extended=session.agent.config.context_refs_extended,
+                    )
+                    if ref["type"] == "file"
+                ]
                 if tasks is None:
                     if not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 12000:
                         raise CollaborationError("目标需为 1–12000 字")
-                    tasks = service.runner.plan(goal)
-                self._send_json(service.create(goal, tasks, body.get("requestId", "")))
+                    # M32-B：草案创建时构建一次共同事实包，协调/执行/验收共用。
+                    pack = None
+                    if session.agent.config.collaboration_context_pack:
+                        from ..agents.context_pack import build_context_pack
+                        pack = build_context_pack(session.agent.config.workspace, goal, attachments)
+                    tasks = service.runner.plan(goal, attachments, context=pack)
+                    project = service.create(goal, tasks, body.get("requestId", ""), attachments,
+                                             context_pack=pack.to_dict() if pack is not None else None)
+                else:
+                    project = service.create(goal, tasks, body.get("requestId", ""), attachments)
+                self._send_json(project)
                 return
             if len(parts) == 3 and method == "GET":
-                self._send_json(service.get(parts[2]))
+                project = service.get(parts[2])
+                project["archived"] = service.archived(parts[2])
+                self._send_json(project)
                 return
             if len(parts) == 4 and method == "POST":
                 key, action = parts[2:]
                 if action == "start":
-                    result = service.start(key)
+                    result = session.collaboration_start(key)
                 elif action == "stop":
                     result = service.stop(key)
                 elif action == "deliver":
                     result = session.collaboration_deliver(key)
+                elif action in {"apply-preview", "apply", "rollback"}:
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        raise CollaborationError("请求体必须是对象")
+                    if action == "apply-preview":
+                        result = session.collaboration_preview_apply(
+                            key, body.get("target", ""), body.get("strategy", "fail"))
+                    elif action == "apply":
+                        result = session.collaboration_apply(
+                            key, body.get("target", ""), body.get("strategy", "fail"))
+                    else:
+                        result = session.collaboration_rollback(key, body.get("recordId", ""))
+                elif action == "archive":
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        raise CollaborationError("请求体必须是对象")
+                    result = service.archive(key, bool(body.get("archived", True)))
                 elif action in {"revise", "message", "artifact"}:
                     body = self._read_json()
                     if not isinstance(body, dict):
@@ -2206,6 +4158,7 @@ class VibeHandler(BaseHTTPRequestHandler):
 
         - `GET  /api/discussions`                 最近摘要
         - `POST /api/discussions`                 开一场（`requestId` 必填，幂等）
+        - `POST /api/discussions/plan`            按议题识别临时角色（不落盘）
         - `GET  /api/discussions/{id}?after=<seq>` 详情 / 增量
         - `POST /api/discussions/{id}/message`     用户插话
         - `POST /api/discussions/{id}/resume`      续跑
@@ -2237,6 +4190,23 @@ class VibeHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     {"error": "方法不支持"}, status=HTTPStatus.METHOD_NOT_ALLOWED
                 )
+                return
+
+            # 自动识别角色：必须先于详情分支，否则 "plan" 会被当成讨论 id。
+            if len(parts) == 3 and parts[2] == "plan":
+                if method != "POST":
+                    self._send_json(
+                        {"error": "方法不支持"}, status=HTTPStatus.METHOD_NOT_ALLOWED
+                    )
+                    return
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    self._send_json(
+                        {"error": "请求体需为 JSON 对象"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                self._send_json(session.discussion_plan(body))
                 return
 
             if len(parts) == 3:
@@ -2576,9 +4546,8 @@ class VibeHandler(BaseHTTPRequestHandler):
         """
         cfg = session.agent.config
         key = cfg.api_key or ""
-        masked = ("•" * max(0, len(key) - 4) + key[-4:]) if key else ""
-        self._send_json(
-            {
+        masked = _mask_key(key)
+        payload = {
                 "model": cfg.model,
                 "baseUrl": cfg.base_url,
                 "apiKeyMasked": masked,
@@ -2592,6 +4561,8 @@ class VibeHandler(BaseHTTPRequestHandler):
                 "completionSuffixChars": cfg.completion_suffix_chars,
                 # MCP 开关（L 管理面）：面板回填用；envLocked 已自动带上 mcp_enabled
                 "mcpEnabled": bool(getattr(cfg, "mcp_enabled", False)),
+                # 图片输入（多模态）：面板回填用；envLocked 自动带 vision_mode。
+                "visionMode": cfg.vision_mode,
                 # 联网检索（M7）：九字段面板回填用；webSearchEndpoint 是按
                 # provider 派生的只读展示（gateway = 治理面 <server>/api/v1/search），
                 # 界面在 searxng 模式下才编辑 webSearchUrl。
@@ -2606,18 +4577,42 @@ class VibeHandler(BaseHTTPRequestHandler):
                 "webTimeout": cfg.web_timeout,
                 "webMaxBytes": cfg.web_max_bytes,
                 "webSearchMaxResults": cfg.web_search_max_results,
+                # 多智能体讨论 / 协作执行（M30）：面板回填用；envLocked 已自动带上
+                # multi_agent_enabled / collaboration_enabled。
+                "multiAgentEnabled": bool(cfg.multi_agent_enabled),
+                "collaborationEnabled": bool(cfg.collaboration_enabled),
+                # 外部发言后端白名单（M34-B）：逗号分隔；envLocked 已自动带上。
+                "agentCliAllowed": getattr(cfg, "agent_cli_allowed", "codex"),
+                # 本地分发（M35-C）：密钥只回「是否已配置」+ 掩码，绝不回明文。
+                "distributionKeySet": bool(_distribution_policy()["key"]),
+                "distributionKeyMasked": _mask_key(_distribution_policy()["key"]),
+                "distributionRequireSigned": bool(
+                    _distribution_policy()["require_signed"]
+                ),
                 # 模型选择器（M9-I）：面板回填用（只读展示，配置来自环境变量 VIBE_MODEL_ROUTER*）
                 "modelRouterEnabled": cfg.model_router_enabled,
                 "modelRouterPolicy": cfg.model_router_policy,
                 "modelRouterDefault": cfg.model_router_default,
                 "envLocked": env_locked_fields(),
+                # 模型档案（P3+）：常用自定义端点清单，只回掩码密钥。
+                "modelProfiles": profiles_public_view(cfg.model, cfg.base_url),
+                "modelProfilesPath": str(profiles_path()),
                 # 「接入了治理面」与「模型配置被治理面接管」是两件事：
                 # 前者只影响状态徽标，后者才决定界面能否保存（见 is_config_locked）。
                 "governance": session.governance is not None,
                 "modelLocked": session.governance is not None
                 and is_config_locked(session.governance),
-            }
-        )
+        }
+        # 办公生态连接器（M35-F）：**只在门控开启时**追加字段 —— 关闭态
+        # GET /api/settings 的响应形状与改造前逐字节一致。webhook 只回主机名。
+        if cfg.connector_enabled:
+            state = session.connector_state()
+            payload["connectorEnabled"] = state["enabled"]
+            payload["connectorWebhookSet"] = state["webhookSet"]
+            payload["connectorWebhookHost"] = state["webhookHost"]
+            payload["connectorProvider"] = state["provider"]
+            payload["connectorProviderLocked"] = state["providerLocked"]
+        self._send_json(payload)
 
     def _handle_models_list(self, session: Session, query: dict[str, list[str]]) -> None:
         """`GET /api/models?baseUrl=&apiKey=`：列出端点可用模型。
@@ -2660,6 +4655,7 @@ class VibeHandler(BaseHTTPRequestHandler):
         否则会出现「列表里点得到、真引用却被拒」这种最恼人的不一致。
         """
         paths = self.server.ctx.session.agent.paths  # type: ignore[attr-defined]
+        session = self.server.ctx.session  # type: ignore[attr-defined]
         rtype = (query.get("type") or ["file"])[0].strip().lower()
         needle = (query.get("q") or [""])[0].strip().lower()
         try:
@@ -2668,9 +4664,11 @@ class VibeHandler(BaseHTTPRequestHandler):
             limit = MAX_REF_ITEMS
         limit = max(1, min(limit, MAX_REF_ITEMS))
 
-        if rtype not in _REF_TYPES:
+        extended = bool(session.agent.config.context_refs_extended)
+        allowed = _REF_TYPES + (_EXTENDED_REF_TYPES if extended else ())
+        if rtype not in allowed:
             self._send_json(
-                {"error": f"不支持的 type：{rtype!r}（仅 {'/'.join(_REF_TYPES)}）"},
+                {"error": f"不支持的 type：{rtype!r}（仅 {'/'.join(allowed)}）"},
                 status=HTTPStatus.BAD_REQUEST,
             )
             return
@@ -2699,6 +4697,42 @@ class VibeHandler(BaseHTTPRequestHandler):
                 items.append({"type": "folder", "value": rel, "label": f"{rel}/", "detail": "目录"})
                 if len(items) >= limit:
                     break
+        elif rtype == "docs":
+            # 文档目录：与 folder 同一遍历口径，界面选中后按目录引用。
+            for rel in iter_workspace_dirs(paths):
+                if needle and needle not in rel.lower():
+                    continue
+                items.append(
+                    {"type": "docs", "value": rel, "label": f"{rel}/", "detail": "文档目录"}
+                )
+                if len(items) >= limit:
+                    break
+        elif rtype == "term":
+            # 终端会话：value 是 termId；界面选中后先推快照换 token，再作为 ref。
+            cfg = session.agent.config
+            if cfg.terminal_enabled:
+                for alive in (session.term_list().get("sessions") or []):
+                    if not isinstance(alive, dict):
+                        continue
+                    term_id = str(alive.get("id") or "")
+                    if not term_id:
+                        continue
+                    label = str(alive.get("label") or term_id)
+                    if needle and needle not in label.lower() and needle not in term_id.lower():
+                        continue
+                    items.append(
+                        {
+                            "type": "term",
+                            "value": term_id,
+                            "label": f"▣ {label}",
+                            "detail": "终端输出（选择后推送快照）",
+                        }
+                    )
+                    if len(items) >= limit:
+                        break
+        elif rtype == "web":
+            # 网页没有候选：由用户手填 URL，故这里恒空（界面给输入框）。
+            items = []
         else:  # file
             for rel in iter_workspace_files(paths):
                 if needle and needle not in rel.lower():
@@ -2822,10 +4856,9 @@ class VibeHandler(BaseHTTPRequestHandler):
             )
             return
         payload = {**gitinfo.status(session.agent.config.workspace), "ok": True}
-        if "checkpointId" in result:
-            payload["checkpointId"] = result.get("checkpointId")
-        if "oid" in result:
-            payload["oid"] = result.get("oid")
+        for key in ("checkpointId", "oid", "blocks", "counts", "markers"):
+            if key in result:
+                payload[key] = result.get(key)
         self._send_json(payload)
 
     # ------------------------------------------------------------------ SSE
@@ -3211,6 +5244,36 @@ class VibeHandler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
 
+    def _send_file(self, path: Path, content_type: str) -> None:
+        """发送文件下载响应（P1 PPT 导出用）。"""
+        data = path.read_bytes()
+        # HTTP 头只能 ASCII：中文文件名走 RFC 5987 filename*=UTF-8''<pct-encoded>
+        quoted_name = urllib.parse.quote(path.name)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header(
+            "Content-Disposition",
+            f"attachment; filename*=UTF-8''{quoted_name}",
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _read_json_body(self) -> dict[str, Any]:
+        """读取 POST 请求的 JSON body。"""
+        length = int(self.headers.get("Content-Length", 0))
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+
 
 # --------------------------------------------------------------------------- 生命周期
 class HostServer:
@@ -3235,7 +5298,9 @@ class HostServer:
         # 先绑定端口再建 guard：guard 需要实际端口才能拼出合法的 Origin 白名单
         self._server = VibeServer(("127.0.0.1", port))
         actual_port = self._server.server_address[1]
-        self.guard = guard or HostGuard(port=actual_port)
+        self.guard = guard or HostGuard(
+            port=actual_port, allow_query_token=config.allow_query_token
+        )
         # registry / store / client 一并交给 ctx：切换工作区时要用它们原样重建
         # 一套新上下文，而不是从头再猜一遍（见 ServerContext.switch_workspace）。
         self.ctx = ServerContext(
@@ -3352,9 +5417,15 @@ def main(argv: list[str] | None = None) -> int:
     overrides.update(effective_completion_overrides(os.environ, load_settings()))
     # MCP 开关（L 管理面）：与模型/补全同一优先级链；关闭时不 spawn 任何子进程。
     overrides.update(effective_mcp_overrides(os.environ, load_settings()))
+    # 图片输入（多模态）：与上面同一条优先级链，默认 off。
+    overrides.update(effective_vision_overrides(os.environ, load_settings()))
     # 联网检索九字段（M7）：与模型/补全/MCP 同一优先级链；默认关闭时
     # 工具清单与 M6 现状逐字节一致（web 工具不注册）。
     overrides.update(effective_web_overrides(os.environ, load_settings()))
+    # 多智能体讨论 / 协作执行（M30）：与上面同一条优先级链，默认关闭。
+    overrides.update(effective_agent_mode_overrides(os.environ, load_settings()))
+    # 审批模式（Composer V2）：只影响 SAFE 级；REVIEW 恒人工确认（ADR-008）。
+    overrides.update(effective_approval_overrides(os.environ, load_settings()))
 
     try:
         config = Config.load(args.workspace, **overrides)
@@ -3393,6 +5464,13 @@ def main(argv: list[str] | None = None) -> int:
         # 给壳（Electron 主进程）解析用：单独一行，便于逐行读取
         print(f"VIBE_URL={host.url}", flush=True)
     ui.ok(f"界面地址 {host.url}")
+    # 诊断日志环：只留一行启动摘要（地址/工作区/模型），供排障时确认
+    # 「服务到底是哪个工作区、连的哪个模型」。出口会再脱敏一遍。
+    LOGS.add(
+        "info",
+        "host",
+        f"启动 {host.url} | workspace={config.workspace} | model={config.model}",
+    )
     ui.info("按 Ctrl+C 退出。")
 
     if not args.no_open:

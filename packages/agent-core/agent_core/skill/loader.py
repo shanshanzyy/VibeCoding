@@ -155,4 +155,18 @@ def load_skills(
     return skills, warnings
 
 
-__all__ = ["SkillSpec", "load_skills"]
+def parse_skill_text(
+    text: str, fallback_name: str = ""
+) -> tuple[str, str, str]:
+    """解析单份 SKILL.md 文本：返回 `(name, description, body)`。
+
+    与 `load_skills()` 同一口径（front-matter → name/description，正文单独
+    返回），供本地分发的导出/导入在校验阶段复用，避免两套解析漂移。
+    """
+    meta, body = _parse_front_matter(text)
+    name = (meta.get("name") or fallback_name or "unnamed").strip()
+    description = (meta.get("description") or _first_line(body)).strip()
+    return name, description, body
+
+
+__all__ = ["SkillSpec", "load_skills", "parse_skill_text"]

@@ -232,7 +232,10 @@ class Scheduler:
         try:
             task_id = self._pool.submit(job.prompt)
         except Exception as exc:  # noqa: BLE001 - 提交失败只记审计，不影响别处
-            self._store.upsert(replace(job, last_state="failed"))
+            # 与 `_fire` 同一条路径：内存与库都要更新，否则界面读到的还是旧状态。
+            self._persist(
+                replace(job, last_state=f"failed:{type(exc).__name__}")
+            )
             self._audit_record(job, action="failed", ms=int((time.time() - t0) * 1000))
             self._emit(job, "failed", task_id="")
             return None
@@ -247,6 +250,29 @@ class Scheduler:
         self._audit_record(updated, action="triggered", ms=int((time.time() - t0) * 1000))
         self._emit(updated, "triggered", task_id=task_id)
         return task_id
+
+    def record_result(self, task_id: str, state: str) -> bool:
+        """任务跑完回填终态：`triggered` 只代表「已投出」，不是结果。
+
+        只回填 `last_task_id` 对得上的 job —— 任务删除或改排期后，迟到的
+        回调不能写到别人头上。回填不碰 `next_run_at`：结果与排期无关。
+        返回是否命中，供调用方（及测试）区分「回填了」与「无此任务」。
+        """
+        if not task_id or state not in ("succeeded", "failed", "cancelled", "timeout"):
+            return False
+        with self._lock:
+            target = next(
+                (job for job in self._jobs.values() if job.last_task_id == task_id),
+                None,
+            )
+        if target is None:
+            return False
+        # `_persist` 内部自己加锁，这里不能持锁调用（Lock 不可重入）。
+        updated = replace(target, last_state=state)
+        self._persist(updated)
+        self._audit_record(updated, action=state, ms=0)
+        self._emit(updated, state, task_id=task_id)
+        return True
 
     # ---------------------------------------------------------------- 查询
     def list_jobs(self) -> list[dict[str, Any]]:

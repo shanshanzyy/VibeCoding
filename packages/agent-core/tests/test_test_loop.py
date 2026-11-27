@@ -97,7 +97,9 @@ class TestLoopRunTests(_Harness):
         completed = subprocess.CompletedProcess(
             args=command, returncode=returncode, stdout=stdout, stderr=stderr
         )
-        with mock.patch("agent_core.loop.agent.subprocess.run", return_value=completed):
+        # 执行收口到 agent_core.execution（M35-A3，本地/远端同一条路），
+        # 因此打桩点也跟着搬到那里；测试意图不变：控制退出码与输出。
+        with mock.patch("agent_core.execution.subprocess.run", return_value=completed):
             return agent._run_test_loop(call, command, max_rounds)
 
     def test_pass_records_success(self) -> None:

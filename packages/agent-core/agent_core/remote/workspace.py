@@ -29,6 +29,7 @@ from pathlib import Path
 from ..edit.patcher import PatchPlan, TextDoc, plan_patch
 from ..errors import SandboxViolation
 from .connection import RemoteConnection
+from .errors import RemoteError
 from .pathguard import RemotePathGuard
 from .transport import Capabilities, RemoteResult, SSHTransport
 
@@ -193,15 +194,38 @@ class RemoteWorkspace:
         )
 
     # ------------------------------------------------------------------ 写入
-    def write(self, rel: str, content: str, *, newline: str = "\n") -> dict[str, object]:
+    def write(
+        self,
+        rel: str,
+        content: str,
+        *,
+        newline: str = "\n",
+        encoding: str = "utf-8",
+        had_bom: bool = False,
+        trailing_newline: bool | None = None,
+    ) -> dict[str, object]:
         """整文件写入（远端新建或覆盖）。
 
         与本地 `write_file` 同性质：是**例外路径**，调用方必须先拿到用户确认
         （工具层把它放在 REVIEW 门后面，见 tools/remote.py）。
+
+        `encoding` / `had_bom` / `trailing_newline` 是可选的**保真参数**：
+        批量替换会读回原文件的三项状态再原样写回；默认值保持既有调用行为不变，
+        即「UTF-8、无 BOM、按正文是否以换行结尾」。
         """
         abs_path = self.guard.check_write(rel)
         self._assert_realpath_inside(abs_path, for_write=True)
-        doc = TextDoc.from_text(content, newline=newline)
+        doc = TextDoc(
+            text=content,
+            encoding=encoding,
+            had_bom=had_bom,
+            newline=newline,
+            trailing_newline=(
+                content.endswith("\n")
+                if trailing_newline is None
+                else bool(trailing_newline)
+            ),
+        )
         payload = doc.render(content)
         info = self.transport.write_bytes(abs_path, payload)
         info["rel_path"] = self.guard.relative(abs_path)
@@ -313,9 +337,53 @@ class RemoteWorkspace:
         return found, truncated
 
     # ------------------------------------------------------------------ 执行
+    def exec(
+        self,
+        argv: list[str],
+        *,
+        cwd_rel: str = "",
+        timeout: int | None = None,
+        max_bytes: int | None = None,
+    ) -> RemoteResult:
+        """在远端执行 argv（M35-A1 的 exec 协议）。
+
+        只接受 argv 数组 —— 不接受命令行字符串，因此管道、重定向、`$()` 没有
+        任何被解释的机会（参数的切分已在上层 CommandGuard 完成）。`cwd_rel`
+        是**相对工作区根**的目录，同样要过 jail；路径越界直接抛错，不回退到根。
+
+        `max_bytes` 是单条流的字符上限（与本地 `run_command` 的 `_MAX_CAPTURE`
+        同口径：按字符截断，避免多字节字符被砍成半个）。上限在本地截断，
+        远端仍会传完整输出 —— 这是当前链路的已知代价，语义与本地保持一致。
+        """
+        if not argv:
+            raise RemoteError("远端命令为空", kind="remote")
+        if cwd_rel:
+            directory = self.guard.check_list(cwd_rel)
+            # 目录本身也要防软链逃逸：否则 `cwd=link_to_etc && cat passwd` 能绕开 jail。
+            self._assert_realpath_inside(directory, for_write=False)
+        else:
+            directory = self.guard.root_resolved
+
+        result = self.transport.run(
+            argv, cwd=directory, timeout=timeout, kill_tree=True
+        )
+        if max_bytes is None:
+            return result
+        limit = max(0, int(max_bytes))
+        stdout = result.stdout[:limit]
+        stderr = result.stderr[:limit]
+        if stdout == result.stdout and stderr == result.stderr:
+            return result
+        return RemoteResult(
+            returncode=result.returncode,
+            stdout=stdout,
+            stderr=stderr,
+            duration=result.duration,
+        )
+
     def run_argv(self, argv: list[str], *, timeout: int | None = None) -> RemoteResult:
         """在远端工作目录执行 argv。**参数已由上层沙箱分析过**（见 tools/remote.py）。"""
-        return self.transport.run(argv, cwd=self.guard.root_resolved, timeout=timeout)
+        return self.exec(argv, timeout=timeout)
 
     # ------------------------------------------------------------------ 校验
     def _assert_realpath_inside(self, abs_path: str, *, for_write: bool) -> None:

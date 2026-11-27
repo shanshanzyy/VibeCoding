@@ -160,6 +160,27 @@ async function overview(ctx) {
     metric('运行时长（秒）', health.uptimeSeconds !== undefined ? health.uptimeSeconds : '—'),
     metric('我的角色', (ctx.actor.roles || []).join(', ') || '—'),
   ]));
+
+  // 治理指标（近 7 天）：审计事件总量 / 代码审查次数 / 审查抓到的严重问题数。
+  // 全部来自服务端聚合（/audit/summary 的 review 段），前端不拉明细自己估；
+  // 权限不足时如实说明，不用 0 冒充「一切正常」。
+  if (ctx.can('audit:read')) {
+    try {
+      const since = Math.floor(Date.now() / 1000) - 7 * 24 * 3600;
+      const summary = await getJson('/api/v1/audit/summary', { since });
+      const review = summary.review || {};
+      nodes.push(cards([
+        metric('近 7 天审计事件', summary.total === undefined ? '—' : summary.total),
+        metric('近 7 天代码审查', review.runs === undefined ? '—' : review.runs),
+        metric('审查严重问题', review.severityHigh === undefined ? '—' : review.severityHigh),
+      ]));
+    } catch (error) {
+      nodes.push(cards([metric('治理指标', '读取失败：' + (error.message || error))]));
+    }
+  } else {
+    nodes.push(cards([metric('治理指标', '当前角色无 audit:read 权限')]));
+  }
+
   nodes.push(card('我的身份', jsonBlock(ctx.actor)));
   return nodes;
 }
@@ -279,23 +300,65 @@ async function devices(ctx) {
   return nodes;
 }
 
+/* 两段式确认：第一次点击只进入「确认」态（按钮变红、文案说明写入目标），
+   第二次才真正提交；5 秒不操作自动还原。策略与配额影响全员，
+   不能一次误触就落库。 */
+function confirmButton(label, run, confirmText) {
+  const button = el('button', { type: 'button', class: 'btn' }, [label]);
+  let armed = false;
+  let timer = 0;
+  const reset = () => {
+    armed = false;
+    button.classList.remove('danger');
+    button.textContent = label;
+    clearTimeout(timer);
+  };
+  button.addEventListener('click', async () => {
+    if (!armed) {
+      armed = true;
+      button.classList.add('danger');
+      button.textContent = typeof confirmText === 'function' ? confirmText() : confirmText;
+      timer = setTimeout(reset, 5000);
+      return;
+    }
+    reset();
+    button.disabled = true;
+    try {
+      await run();
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 /* ------------------------------------------------------------------ 策略 */
 async function policy(ctx) {
   const nodes = [];
-  const current = await getJson('/api/v1/policy');
-  nodes.push(card('当前生效策略', jsonBlock(current)));
+  const currentBox = el('div');
+  const versionsBox = el('div');
 
-  const versions = await getJson('/api/v1/policy/versions', { scopeType: 'global' });
-  nodes.push(card('版本历史（global）', autoTable(versions.versions)));
+  // 写成功后直接换掉上面两张卡：否则刚发布完，面板还在展示旧策略。
+  const refresh = async () => {
+    while (currentBox.firstChild) currentBox.removeChild(currentBox.firstChild);
+    currentBox.appendChild(jsonBlock(await getJson('/api/v1/policy')));
+    while (versionsBox.firstChild) versionsBox.removeChild(versionsBox.firstChild);
+    const history = await getJson('/api/v1/policy/versions', { scopeType: 'global' });
+    versionsBox.appendChild(autoTable(history.versions));
+  };
+  await refresh();
+  nodes.push(card('当前生效策略', currentBox));
+  nodes.push(card('版本历史（global）', versionsBox));
 
   if (ctx.can('policy:write')) {
     const scopeType = selectInput([
       { value: 'global', label: 'global' }, { value: 'team', label: 'team' }, { value: 'user', label: 'user' },
     ]);
     const scopeId = textInput('作用域 id（global 留空）');
+    const note = textInput('发布说明（可选）');
     const document_ = el('textarea', { rows: 8, class: 'json', text: '{}' });
     const result = el('div', { class: 'empty', text: '' });
-    const button = actionButton('发布策略', async () => {
+    const submit = async () => {
       result.className = 'empty';
       let parsed;
       try {
@@ -305,19 +368,30 @@ async function policy(ctx) {
         result.textContent = 'policy 不是合法 JSON：' + (error.message || error);
         return;
       }
+      result.textContent = '发布中…';
       try {
         const published = await postJson('/api/v1/policy', {
-          scopeType: scopeType.value, scopeId: scopeId.value.trim(), policy: parsed,
+          scopeType: scopeType.value,
+          scopeId: scopeId.value.trim(),
+          policy: parsed,
+          note: note.value.trim(),
         });
         result.className = 'code';
         result.textContent = '已发布：' + JSON.stringify(published);
+        await refresh();
       } catch (error) {
         result.className = 'err';
         result.textContent = error.message || String(error);
       }
-    });
+    };
+    const button = confirmButton('发布策略', submit, () => (
+      `确认发布到 ${scopeType.value}${scopeId.value.trim() ? ':' + scopeId.value.trim() : ''}？`
+    ));
     nodes.push(card('发布策略', [
-      el('div', { class: 'form' }, [field('作用域', scopeType), field('作用域 id', scopeId), button]),
+      el('div', { class: 'form' }, [
+        field('作用域', scopeType), field('作用域 id', scopeId),
+        field('发布说明', note), button,
+      ]),
       document_, result,
     ]));
   }
@@ -327,18 +401,103 @@ async function policy(ctx) {
 /* ------------------------------------------------------------------ 配额 */
 async function quota(ctx) {
   const nodes = [];
-  const status = await getJson('/api/v1/quota');
-  nodes.push(cards([
-    metric('日期', status.day || '—'),
-    metric('今日云 tokens', status.usage ? status.usage.cloudTokens : '—'),
-    metric('预留 tokens', status.usage ? status.usage.reservedTokens : '—'),
-    metric('今日请求数', status.usage ? status.usage.requests : '—'),
-    metric('额度来源', status.source || '—'),
-  ]));
-  nodes.push(card('配额视图（原始）', jsonBlock(status)));
+  const metricsBox = el('div');
+  const rawBox = el('div');
+  const policiesBox = el('div');
 
-  const policies = await getJson('/api/v1/quota/policies');
-  nodes.push(card('显式配额策略', autoTable(policies.policies)));
+  // 写入后重拉一次，指标、原始视图、策略表同源更新（别让表格落后于刚保存的值）。
+  const refresh = async () => {
+    const status = await getJson('/api/v1/quota');
+    while (metricsBox.firstChild) metricsBox.removeChild(metricsBox.firstChild);
+    metricsBox.appendChild(cards([
+      metric('日期', status.day || '—'),
+      metric('今日云 tokens', status.usage ? status.usage.cloudTokens : '—'),
+      metric('预留 tokens', status.usage ? status.usage.reservedTokens : '—'),
+      metric('今日请求数', status.usage ? status.usage.requests : '—'),
+      metric('额度来源', status.source || '—'),
+    ]));
+    while (rawBox.firstChild) rawBox.removeChild(rawBox.firstChild);
+    rawBox.appendChild(card('配额视图（原始）', jsonBlock(status)));
+    const policies = await getJson('/api/v1/quota/policies');
+    while (policiesBox.firstChild) policiesBox.removeChild(policiesBox.firstChild);
+    policiesBox.appendChild(card('显式配额策略', autoTable(policies.policies)));
+  };
+  await refresh();
+  nodes.push(metricsBox, rawBox, policiesBox);
+
+  // 预算推导：budget/unitPrice/window 由服务端换算成「每人每日 tokens」。
+  // 前端不复刻公式，只展示服务端返回的推导值 —— 两套算法迟早对不上。
+  if (ctx.can('quota:read')) {
+    const budgetScope = selectInput([
+      { value: 'user', label: 'user' }, { value: 'team', label: 'team' }, { value: 'global', label: 'global' },
+    ]);
+    const budgetScopeId = textInput('作用域 id（global 留空）');
+    const budgetInput = numberInput(0);
+    const unitPriceInput = numberInput(0);
+    const windowInput = numberInput(0);
+    [budgetInput, unitPriceInput, windowInput].forEach((input) => { input.min = '0'; });
+    const budgetSummary = el('div', { class: 'empty', text: '读取或写入后显示服务端推导结果。' });
+
+    const show = (data) => {
+      budgetSummary.className = 'empty';
+      budgetSummary.textContent = (data.set ? '已设置' : '未设置')
+        + ` · budget=${data.budget ?? 0} · unitPrice=${data.unitPrice ?? 0} · window=${data.window ?? 0}`
+        + ` → 每人每日 ${data.derivedDailyCloudTokens ?? 0} tokens · 成员 ${data.members ?? 1}`;
+    };
+    const loadBudget = async () => {
+      try {
+        const data = await getJson('/api/v1/quota/budget', {
+          scopeType: budgetScope.value, scopeId: budgetScopeId.value.trim(),
+        });
+        // 读出来直接回填，形成「读 → 改 → 写」的闭环，不用手抄旧值。
+        budgetInput.value = String(data.budget ?? 0);
+        unitPriceInput.value = String(data.unitPrice ?? 0);
+        windowInput.value = String(data.window ?? 0);
+        show(data);
+      } catch (error) {
+        budgetSummary.className = 'err';
+        budgetSummary.textContent = error.message || String(error);
+      }
+    };
+    const readButton = actionButton('读取预算', loadBudget);
+
+    const saveBudget = async () => {
+      budgetSummary.className = 'empty';
+      budgetSummary.textContent = '写入中…';
+      try {
+        const saved = await postJson('/api/v1/quota/budget', {
+          scopeType: budgetScope.value,
+          scopeId: budgetScopeId.value.trim(),
+          budget: Number(budgetInput.value) || 0,
+          unitPrice: Number(unitPriceInput.value) || 0,
+          window: Number(windowInput.value) || 0,
+        });
+        show(saved);
+        // 预算会影响无显式策略时的默认额度，概览一起刷新。
+        await refresh();
+      } catch (error) {
+        budgetSummary.className = 'err';
+        budgetSummary.textContent = error.message || String(error);
+      }
+    };
+    const saveButton = confirmButton('写入预算', saveBudget, () => (
+      `确认把 ${budgetScope.value}${budgetScopeId.value.trim() ? ':' + budgetScopeId.value.trim() : ''} 的预算设为`
+      + ` ${Number(budgetInput.value) || 0}？`
+    ));
+
+    const budgetControls = [
+      field('作用域', budgetScope), field('作用域 id', budgetScopeId),
+      field('预算 budget（unitPrice>0 时按成本，否则按 token）', budgetInput),
+      field('单价 unitPrice（0 = budget 直接是 token 数）', unitPriceInput),
+      field('窗口天数 window（0 = 当月）', windowInput),
+      readButton,
+    ];
+    if (ctx.can('quota:write')) budgetControls.push(saveButton);
+    nodes.push(card('预算推导（无显式策略时生效）', [
+      el('div', { class: 'form' }, budgetControls),
+      budgetSummary,
+    ]));
+  }
 
   if (ctx.can('quota:write')) {
     const scopeType = selectInput([
@@ -349,21 +508,29 @@ async function quota(ctx) {
     const dailyRequests = numberInput(0);
     const rpm = numberInput(0);
     const result = el('div', { class: 'empty', text: '' });
-    const button = actionButton('设置配额', async () => {
+    const submit = async () => {
+      result.className = 'empty';
+      result.textContent = '保存中…';
       try {
         const saved = await postJson('/api/v1/quota', {
-          scopeType: scopeType.value, scopeId: scopeId.value.trim(),
+          scopeType: scopeType.value,
+          scopeId: scopeId.value.trim(),
           dailyCloudTokens: Number(cloudTokens.value) || 0,
           dailyRequests: Number(dailyRequests.value) || 0,
           requestsPerMinute: Number(rpm.value) || 0,
         });
         result.className = 'code';
         result.textContent = '已保存：' + JSON.stringify(saved);
+        await refresh();
       } catch (error) {
         result.className = 'err';
         result.textContent = error.message || String(error);
       }
-    });
+    };
+    const button = confirmButton('设置配额', submit, () => (
+      `确认把 ${scopeType.value}${scopeId.value.trim() ? ':' + scopeId.value.trim() : ''} 设为`
+      + ` ${Number(cloudTokens.value) || 0} tokens / ${Number(dailyRequests.value) || 0} 请求 / ${Number(rpm.value) || 0} RPM？`
+    ));
     nodes.push(card('设置显式配额', [
       el('div', { class: 'form' }, [
         field('作用域', scopeType), field('作用域 id', scopeId),
@@ -377,15 +544,222 @@ async function quota(ctx) {
 }
 
 /* ------------------------------------------------------------------ 审计 */
+/* datetime-local 的输入按浏览器本地时区解析成秒级时间戳；
+   空值 / 非法值返回 undefined，交给 toQuery 丢弃，语义就是「不限」。 */
+function toEpoch(value) {
+  if (!value) return undefined;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? undefined : Math.floor(ms / 1000);
+}
+
+/* 反向：秒级时间戳 → datetime-local 需要的时间串（按本地时区）。
+   快捷筛选只是把结果写进起止输入框，所以手动改值时两边永远一致。 */
+function toLocalInput(epochSeconds) {
+  const date = new Date(epochSeconds * 1000);
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/* 翻页按钮要自己管 disabled（actionButton 会在 finally 里无条件恢复），
+   所以这里不套 actionButton。 */
+function plainButton(label, onClick, className) {
+  const button = el('button', { type: 'button', class: className || 'btn' }, [label]);
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+/* 事件类型着色：按命名空间分组，不给 132 种类型各配一色 —— 色只做辅助识别，
+   语义始终以文字为准；不认识的类型回退灰色，不会因词表新增而丢标记。 */
+const EVENT_TONES = [
+  ['security.', 'bad'], ['auth.', 'bad'], ['chain.', 'bad'],
+  ['approval.', 'warn'], ['policy.', 'warn'], ['quota.', 'warn'],
+  ['review.', 'accent'], ['tool.', 'accent'], ['skill.', 'accent'],
+  ['edit.', 'accent'], ['cmd.', 'accent'],
+];
+
+function eventTone(type) {
+  const name = String(type || '');
+  for (const [prefix, tone] of EVENT_TONES) {
+    if (name.indexOf(prefix) === 0) return tone;
+  }
+  return 'dim';
+}
+
+/* 审计事件表：与 autoTable 分开，因为要「类型着色 + 点行展开详情」。
+   详情直接展示服务端返回的整行（含 payload），不在前端做字段筛选 ——
+   审计的价值就在于看到原样数据。 */
+function auditTable(rows) {
+  if (!rows.length) return empty('暂无数据。');
+  const head = el('thead', {}, [el('tr', {}, [
+    el('th', { text: '时间' }),
+    el('th', { text: '类型' }),
+    el('th', { text: '用户' }),
+    el('th', { text: '设备' }),
+    el('th', { text: '会话' }),
+    el('th', { text: 'seq' }),
+    el('th', { text: '' }),
+  ])]);
+  const body = el('tbody');
+  rows.forEach((row) => {
+    const payload = el('td', { colspan: '7' });
+    const detail = el('tr', { class: 'audit-detail' }, [payload]);
+    detail.hidden = true;
+    const arrow = el('span', { class: 'audit-arrow', text: '▸' });
+    const tr = el('tr', { class: 'audit-row' }, [
+      el('td', { text: fmtTime(row.ts) }),
+      el('td', {}, [el('span', { class: 'tag ' + eventTone(row.type), text: row.type || '' })]),
+      el('td', { text: row.userId || '—' }),
+      el('td', { text: row.deviceId || '—' }),
+      el('td', { text: row.sessionId || '—' }),
+      el('td', { text: row.seq === undefined ? '' : String(row.seq) }),
+      el('td', {}, [arrow]),
+    ]);
+    tr.addEventListener('click', () => {
+      const open = detail.hidden;
+      detail.hidden = !open;
+      arrow.textContent = open ? '▾' : '▸';
+      // 首次展开才序列化：一页 100 行时不做无用功。
+      if (open && !payload.firstChild) {
+        payload.appendChild(el('pre', { class: 'audit-payload', text: JSON.stringify(row, null, 2) }));
+      }
+    });
+    body.appendChild(tr);
+    body.appendChild(detail);
+  });
+  return el('table', { class: 'table audit-table' }, [head, body]);
+}
+
 async function audit(ctx) {
   const nodes = [];
   const summary = await getJson('/api/v1/audit/summary');
   nodes.push(cards([metric('事件总数', summary.total), metric('团队', summary.teamId || '（全局）')]));
   nodes.push(card('按类型汇总', autoTable(summary.byType, ['type', 'count'])));
 
-  const events = await getJson('/api/v1/audit/events', { limit: 100 });
-  nodes.push(card('最近事件（最多 100 条）', autoTable(events.events,
-    ['ts', 'type', 'userId', 'teamId', 'deviceId', 'sessionId', 'hash'])));
+  // 事件类型下拉取自服务端契约：手打类型名最容易「看起来对、永远查不到」。
+  // 老服务端没有 schema 端点时退化成只有「全部类型」，不阻断其它筛选。
+  let eventTypes = [];
+  try {
+    const schema = await getJson('/api/v1/audit/schema');
+    eventTypes = Array.isArray(schema.eventTypes) ? schema.eventTypes : [];
+  } catch (error) {
+    eventTypes = [];
+  }
+
+  const typeSelect = selectInput([{ value: '', label: '全部类型' }].concat(
+    eventTypes.map((type) => ({ value: type, label: type }))));
+  const userInput = textInput('用户 id（精确匹配）');
+  const deviceInput = textInput('设备 id（精确匹配）');
+  const sessionInput = textInput('会话 id（精确匹配）');
+  const sinceInput = el('input', { type: 'datetime-local' });
+  const untilInput = el('input', { type: 'datetime-local' });
+  const limitInput = numberInput(100);
+
+  const tableBox = el('div');
+  const note = el('div', { class: 'empty', text: '尚未查询。' });
+  let offset = 0;
+
+  const pageSize = () => Math.min(Math.max(1, Number(limitInput.value) || 100), 1000);
+
+  const load = async () => {
+    while (tableBox.firstChild) tableBox.removeChild(tableBox.firstChild);
+    note.className = 'empty';
+    note.textContent = '加载中…';
+    try {
+      const data = await getJson('/api/v1/audit/events', {
+        eventType: typeSelect.value || undefined,
+        userId: userInput.value.trim() || undefined,
+        deviceId: deviceInput.value.trim() || undefined,
+        sessionId: sessionInput.value.trim() || undefined,
+        since: toEpoch(sinceInput.value),
+        until: toEpoch(untilInput.value),
+        limit: pageSize(),
+        offset,
+      });
+      const rows = data.events || [];
+      const scope = data.scope || {};
+      if (rows.length) tableBox.appendChild(auditTable(rows));
+      const scopeText = scope.teamId ? ` · 团队 ${scope.teamId}` : (scope.orgWide ? ' · 组织范围' : '');
+      note.textContent = rows.length
+        ? `第 ${data.offset + 1}–${data.offset + rows.length} 条 · 每页 ${data.limit}${scopeText}`
+        : '当前条件下没有事件。';
+      // 没有 total 可查：下一页只在「本页取满」时开放，避免点进空页。
+      prevButton.disabled = !data.offset;
+      nextButton.disabled = rows.length < data.limit;
+    } catch (error) {
+      note.className = 'err';
+      note.textContent = error.message || String(error);
+    }
+  };
+
+  const prevButton = plainButton('上一页', () => {
+    offset = Math.max(0, offset - pageSize());
+    load();
+  });
+  const nextButton = plainButton('下一页', () => {
+    offset += pageSize();
+    load();
+  });
+  const queryButton = actionButton('查询', async () => {
+    offset = 0; // 换条件必须回到第一页，否则会停在上一条件的偏移量上
+    await load();
+  });
+  prevButton.disabled = true;
+
+  // 快捷时间：只改起止输入框再查询，不另开接口；手动改时间时高亮自动清掉。
+  // 「全部」= 清空两端，与默认行为一致。
+  const QUICK_RANGES = [
+    { label: '1 小时', seconds: 3600 },
+    { label: '24 小时', seconds: 86400 },
+    { label: '7 天', seconds: 7 * 86400 },
+    { label: '30 天', seconds: 30 * 86400 },
+    { label: '全部', seconds: 0 },
+  ];
+  const quickRangeBox = el('div', {});
+  const quickButtons = [];
+  QUICK_RANGES.forEach((range, index) => {
+    if (index) quickRangeBox.appendChild(el('span', { text: ' ' }));
+    const button = plainButton(range.label, () => {
+      if (range.seconds) {
+        sinceInput.value = toLocalInput(Math.floor(Date.now() / 1000) - range.seconds);
+        untilInput.value = '';
+      } else {
+        sinceInput.value = '';
+        untilInput.value = '';
+      }
+      quickButtons.forEach((item) => item.classList.toggle('active', item === button));
+      offset = 0;
+      load();
+    }, 'btn ghost small');
+    quickButtons.push(button);
+    quickRangeBox.appendChild(button);
+  });
+  const clearQuickActive = () => quickButtons.forEach((item) => item.classList.remove('active'));
+  sinceInput.addEventListener('change', clearQuickActive);
+  untilInput.addEventListener('change', clearQuickActive);
+  quickButtons[quickButtons.length - 1].classList.add('active');
+
+  nodes.push(card('事件查询', [
+    el('div', { class: 'form' }, [
+      field('事件类型', typeSelect),
+      field('用户 id', userInput),
+      field('设备 id', deviceInput),
+      field('会话 id', sessionInput),
+      field('起始时间', sinceInput),
+      field('结束时间', untilInput),
+      field('快捷时间', quickRangeBox),
+      field('每页条数（≤1000）', limitInput),
+      el('div', { class: 'field' }, [
+        el('label', { text: '翻页' }),
+        el('div', {}, [queryButton, el('span', { text: ' ' }), prevButton, el('span', { text: ' ' }), nextButton]),
+      ]),
+    ]),
+    note,
+    tableBox,
+  ]));
+
+  // 打开面板即按默认条件取第一页 —— 与原来的「最近 100 条」等价，但可筛可选。
+  await load();
 
   const deviceId = textInput('deviceId');
   const result = el('div', { class: 'empty', text: '' });

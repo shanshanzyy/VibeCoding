@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
+import re
 import threading
 import time
 import urllib.parse
@@ -32,6 +34,7 @@ from typing import Any, Callable
 
 from . import servers
 from .client import LspClient, LspError
+from ..diagnostics import TIMING
 
 DEFAULT_IDLE_SECONDS = 300
 # 单个请求的等待上限。语言服务器首次索引一个项目可能要几秒，
@@ -41,7 +44,65 @@ _REQUEST_TIMEOUT = 20.0
 # 可能永远不推。等不到就给空结果（界面显示「暂无诊断」而不是转圈）。
 _DIAGNOSTICS_TIMEOUT = 8.0
 
+# 阅读辅助（M26）的正文上限：悬停/签名都是浮层，不能把整页文档塞进去。
+_HOVER_PART_CHARS = 4000
+_HOVER_TOTAL_CHARS = 8000
+_HOVER_PARTS = 16
+_SIGNATURE_LIMIT = 5
+_SIGNATURE_PARAMS = 32
+_SIGNATURE_LABEL_CHARS = 500
+_SIGNATURE_DOC_CHARS = 2000
+
+# 符号补全（M28）：候选是弹层，条数与单条文本都必须有界。
+_COMPLETION_LIMIT = 200
+_COMPLETION_LABEL_CHARS = 300
+_COMPLETION_DETAIL_CHARS = 200
+_COMPLETION_DOC_CHARS = 2000
+_COMPLETION_META_CHARS = 200
+
 _SEVERITY = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+
+# LSP `SymbolKind` → 中文标签。界面直接显示，未知种类回「符号」而不是数字。
+_SYMBOL_KINDS: dict[int, str] = {
+    1: "文件",
+    2: "模块",
+    3: "命名空间",
+    4: "包",
+    5: "类",
+    6: "方法",
+    7: "属性",
+    8: "字段",
+    9: "构造函数",
+    10: "枚举",
+    11: "接口",
+    12: "函数",
+    13: "变量",
+    14: "常量",
+    15: "字符串",
+    16: "数字",
+    17: "布尔",
+    18: "数组",
+    19: "对象",
+    20: "键",
+    21: "空",
+    22: "枚举成员",
+    23: "结构体",
+    24: "事件",
+    25: "运算符",
+    26: "类型参数",
+}
+
+# `CodeActionKind` → 中文标签。前缀匹配（如 `refactor.extract.function`）回大类。
+_ACTION_KIND_LABELS: dict[str, str] = {
+    "quickfix": "快速修复",
+    "refactor": "重构",
+    "refactor.extract": "提取",
+    "refactor.inline": "内联",
+    "refactor.rewrite": "重写",
+    "source": "源码操作",
+    "source.organizeImports": "整理导入",
+    "source.fixAll": "全部修复",
+}
 
 
 def _uri_to_path(uri: str) -> Path | None:
@@ -197,11 +258,295 @@ class LspManager:
             lambda client, uri, lang: self._rename(client, uri, position, new_name),
         )
 
+    # ------------------------------------------------------------------ 代码智能（M19）
+    def references(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        line: int,
+        char: int,
+        include_declaration: bool = False,
+    ) -> dict[str, Any]:
+        """跨文件引用。返回按文件聚合的计数与逐条位置（工作区相对化）。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        base = Path(self._workspace_key(config, abs_path))
+        limit = self._limit(config, "lsp_references_max", 500, 1, 5000)
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._references(
+                client, uri, position, base, include_declaration, limit
+            ),
+        )
+
+    def symbols(self, config: Any, abs_path: Path, rel: str) -> dict[str, Any]:
+        """文件大纲。层级（DocumentSymbol）与扁平（SymbolInformation）都拍平。"""
+        base = Path(self._workspace_key(config, abs_path))
+        limit = self._limit(config, "lsp_symbols_max", 500, 1, 5000)
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._symbols(
+                client, uri, abs_path, base, limit
+            ),
+        )
+
+    def implementation(
+        self, config: Any, abs_path: Path, rel: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """跳转到实现（M25）。只读；服务器未声明能力时不发请求。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        base = Path(self._workspace_key(config, abs_path))
+        limit = self._limit(config, "lsp_references_max", 500, 1, 5000)
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._jump(
+                client,
+                uri,
+                position,
+                base,
+                limit,
+                "textDocument/implementation",
+                "implementationProvider",
+            ),
+        )
+
+    def type_definition(
+        self, config: Any, abs_path: Path, rel: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """跳转到类型定义（M25）。只读；服务器未声明能力时不发请求。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        base = Path(self._workspace_key(config, abs_path))
+        limit = self._limit(config, "lsp_references_max", 500, 1, 5000)
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._jump(
+                client,
+                uri,
+                position,
+                base,
+                limit,
+                "textDocument/typeDefinition",
+                "typeDefinitionProvider",
+            ),
+        )
+
+    # ------------------------------------------------------------------ 阅读辅助（M26）
+    def hover(
+        self, config: Any, abs_path: Path, rel: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """悬停文档（M26）。只读；服务器未声明 `hoverProvider` 时不发请求。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._hover(client, uri, position),
+        )
+
+    def signature_help(
+        self, config: Any, abs_path: Path, rel: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """参数提示（M26）。只读；未声明 `signatureHelpProvider` 时不发请求。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._signature_help(client, uri, position),
+        )
+
+    def document_highlights(
+        self, config: Any, abs_path: Path, rel: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """同文件同名标记（M26）。只读；未声明 `documentHighlightProvider` 时不发请求。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        limit = self._limit(config, "lsp_references_max", 500, 1, 5000)
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._highlights(
+                client, uri, position, limit
+            ),
+        )
+
+    # ------------------------------------------------------------------ 符号补全（M28）
+    def completion(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        line: int,
+        char: int,
+        trigger: str = "",
+        include_edits: bool = False,
+    ) -> dict[str, Any]:
+        """符号补全（M28）。只读；未声明 `completionProvider` 时不发请求。
+
+        ``include_edits`` 只在 M35-E1 补全增强开启时由宿主传入：把
+        `additionalTextEdits`（如自动 import）原样归一化带给界面做显式预览。
+        关闭时返回结构与改造前完全一致。
+        """
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._completion(
+                client, uri, position, trigger, include_edits=include_edits
+            ),
+        )
+
+    def workspace_symbols(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        query: str,
+        *,
+        max_results: int | None = None,
+    ) -> dict[str, Any]:
+        """全仓符号搜索（M25）。以活动文件选服务器，能力缺失时回 `unsupported`。"""
+        base = Path(self._workspace_key(config, abs_path))
+        limit = self._limit(config, "lsp_symbols_max", 500, 1, 5000)
+        if max_results is not None:
+            limit = max(1, min(int(max_results), 5000))
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._workspace_symbols(
+                client, base, query, limit
+            ),
+        )
+
+    def call_hierarchy(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        line: int,
+        char: int,
+        *,
+        direction: str = "in",
+        depth: int | None = None,
+    ) -> dict[str, Any]:
+        """调用关系 BFS。`direction=in` 找调用者，`out` 找被调用者。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        base = Path(self._workspace_key(config, abs_path))
+        max_depth = self._limit(config, "lsp_call_depth", 3, 1, 5)
+        if depth is not None:
+            max_depth = max(1, min(5, int(depth)))
+        limit = self._limit(config, "lsp_references_max", 500, 1, 5000)
+        normalized = "out" if str(direction).lower() in ("out", "outgoing", "callee") else "in"
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._calls(
+                client, uri, position, normalized, max_depth, limit, base
+            ),
+        )
+
+    def impact(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        line: int,
+        char: int,
+        *,
+        depth: int | None = None,
+    ) -> dict[str, Any]:
+        """影响分析：引用 + 调用者按文件聚合。只读，不改任何文件。"""
+        refs = self.references(config, abs_path, rel, line, char, False)
+        if not refs.get("available"):
+            return refs
+        calls = self.call_hierarchy(
+            config, abs_path, rel, line, char, direction="in", depth=depth
+        )
+        files: dict[str, dict[str, Any]] = {}
+        outside = 0
+        for loc in refs.get("locations") or []:
+            if loc.get("outside"):
+                outside += 1
+                continue
+            path = str(loc.get("path") or "")
+            row = files.setdefault(path, {"path": path, "references": 0, "callers": 0})
+            row["references"] += 1
+        callers = 0
+        for node in (calls.get("nodes") if calls.get("available") else []) or []:
+            if node.get("root") or node.get("outside"):
+                continue
+            path = str(node.get("path") or "")
+            row = files.setdefault(path, {"path": path, "references": 0, "callers": 0})
+            row["callers"] += 1
+            callers += 1
+        ordered = sorted(
+            files.values(),
+            key=lambda row: (-(int(row["references"]) + int(row["callers"])), row["path"]),
+        )
+        return {
+            "available": True,
+            "language": refs.get("language") or "",
+            "server": refs.get("server") or "",
+            "files": ordered,
+            "totals": {
+                "files": len(ordered),
+                "references": sum(int(row["references"]) for row in ordered),
+                "callers": callers,
+                "outside": outside,
+            },
+            "truncated": bool(refs.get("truncated") or calls.get("truncated")),
+            "reason": calls.get("reason") or "",
+        }
+
+    def code_actions(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        line: int,
+        char: int,
+        *,
+        with_edit: bool = False,
+    ) -> dict[str, Any]:
+        """代码操作列表。`with_edit=True` 仅供预览内部使用，正文不出本层。"""
+        position = {"line": max(0, int(line)), "character": max(0, int(char))}
+        limit = self._limit(config, "lsp_actions_max", 50, 1, 200)
+        return self._query(
+            config,
+            abs_path,
+            rel,
+            lambda client, uri, lang: self._code_actions(
+                client, uri, position, with_edit, limit
+            ),
+        )
+
     # ------------------------------------------------------------------ 内部
     def _unavailable(self, reason: str, **extra: Any) -> dict[str, Any]:
         return {"available": False, "reason": reason, **extra}
 
     def _query(
+        self,
+        config: Any,
+        abs_path: Path,
+        rel: str,
+        action: Callable[[LspClient, str, str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        # 语言服务器查询包含首次 spawn 与文档同步，耗时波动很大，值得单列。
+        with TIMING.measure("lsp"):
+            return self._query_inner(config, abs_path, rel, action)
+
+    def _query_inner(
         self,
         config: Any,
         abs_path: Path,
@@ -286,27 +631,7 @@ class LspManager:
             {"textDocument": {"uri": uri}, "position": position},
             timeout=self._request_timeout,
         )
-        locations: list[dict[str, Any]] = []
-        workspace = abs_path.resolve().parent
-        for item in _as_list(result):
-            target = _location_of(item)
-            if target is None:
-                continue
-            path, start, end = target
-            try:
-                rel = str(path.resolve().relative_to(workspace))
-            except (ValueError, OSError):
-                rel = ""
-            locations.append(
-                {
-                    "path": rel.replace("\\", "/"),
-                    "outside": not rel,
-                    "line": int(start.get("line") or 0),
-                    "char": int(start.get("character") or 0),
-                    "endLine": int(end.get("line") or 0),
-                    "endChar": int(end.get("character") or 0),
-                }
-            )
+        locations, _ = self._locations(result, abs_path.resolve().parent)
         return {"locations": locations}
 
     def _rename(
@@ -323,6 +648,412 @@ class LspManager:
         )
         files = _workspace_edit_files(result)
         return {"edits": files, "nameChars": len(new_name)}
+
+    def _references(
+        self,
+        client: LspClient,
+        uri: str,
+        position: dict[str, int],
+        base: Path,
+        include_declaration: bool,
+        limit: int,
+    ) -> dict[str, Any]:
+        raw = client.references(uri, position, include_declaration)
+        locations, total = self._locations(raw, base, dedupe=True)
+        counts: dict[str, int] = {}
+        for item in locations:
+            if item["outside"]:
+                continue
+            path = str(item["path"])
+            counts[path] = counts.get(path, 0) + 1
+        # 按条数降序、路径升序：界面第一眼看到的是「被引用最多的文件」
+        files = [
+            {"path": path, "count": count}
+            for path, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        return {
+            "locations": locations[:limit],
+            "files": files,
+            "total": total,
+            "truncated": total > limit,
+        }
+
+    def _symbols(
+        self,
+        client: LspClient,
+        uri: str,
+        abs_path: Path,
+        base: Path,
+        limit: int,
+    ) -> dict[str, Any]:
+        raw = client.document_symbols(uri)
+        symbols: list[dict[str, Any]] = []
+        self._flatten_symbols(_as_list(raw), abs_path, base, "", 0, symbols)
+        return {
+            "symbols": symbols[:limit],
+            "total": len(symbols),
+            "truncated": len(symbols) > limit,
+        }
+
+    @staticmethod
+    def _flatten_symbols(
+        items: list[Any],
+        abs_path: Path,
+        base: Path,
+        container: str,
+        depth: int,
+        out: list[dict[str, Any]],
+    ) -> None:
+        """把两种符号形态统一成「逐条、带层级」的平面列表。
+
+        - `DocumentSymbol`：没有 uri，位置取 `selectionRange`，`children` 递归；
+        - `SymbolInformation`：自带 `location` 与 `containerName`，没有 children。
+        """
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = _short_text(item.get("name"))
+            kind = _safe_int(item.get("kind"))
+            if "location" in item:
+                target = _location_of(item.get("location"))
+                if target is None:
+                    continue
+                path, start, end = target
+                row_container = _short_text(item.get("containerName") or container)
+            else:
+                rng = item.get("selectionRange") or item.get("range") or {}
+                start = rng.get("start") or {}
+                end = rng.get("end") or {}
+                path = abs_path
+                row_container = container
+            out.append(
+                {
+                    "name": name,
+                    "detail": _short_text(item.get("detail")),
+                    "kind": kind,
+                    "kindLabel": _SYMBOL_KINDS.get(kind, "符号"),
+                    "container": row_container,
+                    "depth": depth,
+                    **_location_api(path, start, end, base),
+                }
+            )
+            children = item.get("children")
+            if isinstance(children, list) and children:
+                LspManager._flatten_symbols(
+                    children, abs_path, base, name or container, depth + 1, out
+                )
+
+    def _jump(
+        self,
+        client: LspClient,
+        uri: str,
+        position: dict[str, int],
+        base: Path,
+        limit: int,
+        method: str,
+        capability: str,
+    ) -> dict[str, Any]:
+        """实现 / 类型定义的公共查询：能力未声明就不发请求。"""
+        if not client.supports(capability):
+            return {
+                "locations": [],
+                "total": 0,
+                "truncated": False,
+                "unsupported": True,
+                "reason": f"语言服务器未声明 {capability}",
+            }
+        raw = client.request(
+            method,
+            {"textDocument": {"uri": uri}, "position": position},
+            timeout=self._request_timeout,
+        )
+        locations, total = self._locations(raw, base, dedupe=True)
+        return {
+            "locations": locations[:limit],
+            "total": total,
+            "truncated": total > limit,
+        }
+
+    def _hover(
+        self, client: LspClient, uri: str, position: dict[str, int]
+    ) -> dict[str, Any]:
+        """悬停文档：能力未声明就不发请求（返回不可用而不是空数组冒充成功）。"""
+        if not client.supports("hoverProvider"):
+            return self._unavailable("语言服务器未声明 hoverProvider")
+        raw = client.request(
+            "textDocument/hover",
+            {"textDocument": {"uri": uri}, "position": position},
+            timeout=self._request_timeout,
+        )
+        contents, total, truncated = _hover_contents(raw)
+        return {"contents": contents, "total": total, "truncated": truncated}
+
+    def _signature_help(
+        self, client: LspClient, uri: str, position: dict[str, int]
+    ) -> dict[str, Any]:
+        if not client.supports("signatureHelpProvider"):
+            return self._unavailable("语言服务器未声明 signatureHelpProvider")
+        raw = client.request(
+            "textDocument/signatureHelp",
+            {"textDocument": {"uri": uri}, "position": position},
+            timeout=self._request_timeout,
+        )
+        return _signature_result(raw)
+
+    def _highlights(
+        self,
+        client: LspClient,
+        uri: str,
+        position: dict[str, int],
+        limit: int,
+    ) -> dict[str, Any]:
+        if not client.supports("documentHighlightProvider"):
+            return self._unavailable("语言服务器未声明 documentHighlightProvider")
+        raw = client.request(
+            "textDocument/documentHighlight",
+            {"textDocument": {"uri": uri}, "position": position},
+            timeout=self._request_timeout,
+        )
+        ranges, total, truncated = _highlight_ranges(raw, limit)
+        return {"ranges": ranges, "total": total, "truncated": truncated}
+
+    def _completion(
+        self,
+        client: LspClient,
+        uri: str,
+        position: dict[str, int],
+        trigger: str,
+        include_edits: bool = False,
+    ) -> dict[str, Any]:
+        """符号补全：能力未声明就不发请求（不拿空数组冒充成功）。"""
+        if not client.supports("completionProvider"):
+            return self._unavailable("语言服务器未声明 completionProvider")
+        trigger_char = str(trigger or "")
+        if len(trigger_char) != 1 or trigger_char.isspace():
+            context: dict[str, Any] = {"triggerKind": 1}
+        else:
+            context = {"triggerKind": 2, "triggerCharacter": trigger_char}
+        raw = client.request(
+            "textDocument/completion",
+            {
+                "textDocument": {"uri": uri},
+                "position": position,
+                "context": context,
+            },
+            timeout=self._request_timeout,
+        )
+        return _completion_result(raw, include_edits=include_edits)
+
+    def _workspace_symbols(
+        self, client: LspClient, base: Path, query: str, limit: int
+    ) -> dict[str, Any]:
+        if not client.supports("workspaceSymbolProvider"):
+            return {
+                "symbols": [],
+                "total": 0,
+                "truncated": False,
+                "unsupported": True,
+                "reason": "语言服务器未声明 workspaceSymbolProvider",
+            }
+        raw = client.request(
+            "workspace/symbol", {"query": query}, timeout=self._request_timeout
+        )
+        symbols: list[dict[str, Any]] = []
+        for item in _as_list(raw):
+            if not isinstance(item, dict):
+                continue
+            target = _location_of(item.get("location"))
+            if target is None:
+                continue
+            path, start, end = target
+            kind = _safe_int(item.get("kind"))
+            symbols.append(
+                {
+                    "name": _short_text(item.get("name")),
+                    "kind": kind,
+                    "kindLabel": _SYMBOL_KINDS.get(kind, "符号"),
+                    "container": _short_text(item.get("containerName")),
+                    **_location_api(path, start, end, base),
+                }
+            )
+        # 服务器返回顺序不稳定；按名字排序让同一查询的界面结果可复现。
+        symbols.sort(key=lambda row: (row["name"], row["path"], row["line"]))
+        total = len(symbols)
+        return {
+            "symbols": symbols[:limit],
+            "total": total,
+            "truncated": total > limit,
+        }
+
+    def _locations(
+        self, result: Any, base: Path, *, dedupe: bool = False
+    ) -> tuple[list[dict[str, Any]], int]:
+        """把 `Location` / `Location[]` / `LocationLink[]` 归一成位置列表。
+
+        `dedupe=False` 保持服务器返回顺序（`textDocument/definition` 的既有行为）；
+        `dedupe=True` 按位置去重并排序（引用 / 实现 / 类型定义）。
+        """
+        locations: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for item in _as_list(result):
+            target = _location_of(item)
+            if target is None:
+                continue
+            path, start, end = target
+            api = _location_api(path, start, end, base)
+            if dedupe:
+                key = (
+                    api["path"],
+                    api["line"],
+                    api["char"],
+                    api["endLine"],
+                    api["endChar"],
+                )
+                if key in seen:  # 部分服务器会重复回同一条
+                    continue
+                seen.add(key)
+            locations.append(api)
+        if dedupe:
+            locations.sort(key=lambda row: (row["path"], row["line"], row["char"]))
+        return locations, len(locations)
+
+    def _calls(
+        self,
+        client: LspClient,
+        uri: str,
+        position: dict[str, int],
+        direction: str,
+        max_depth: int,
+        limit: int,
+        base: Path,
+    ) -> dict[str, Any]:
+        prepared = [
+            item
+            for item in _as_list(client.prepare_call_hierarchy(uri, position))
+            if isinstance(item, dict)
+        ]
+        if not prepared:
+            return {
+                "root": None,
+                "nodes": [],
+                "edges": [],
+                "truncated": False,
+                "reason": "当前位置没有可分析的调用符号",
+            }
+        root_item = prepared[0]
+        root_id = _call_id(root_item)
+        nodes: dict[str, dict[str, Any]] = {
+            root_id: _call_node(root_item, base, root=True)
+        }
+        edges: list[dict[str, str]] = []
+        visited: set[str] = set()
+        queue: list[tuple[dict[str, Any], str, int]] = [(root_item, root_id, 0)]
+        reason = ""
+        truncated = False
+        while queue:
+            item, node_id, depth = queue.pop(0)
+            if depth >= max_depth or node_id in visited:
+                continue
+            visited.add(node_id)
+            try:
+                if direction == "in":
+                    raw = client.incoming_calls(item)
+                else:
+                    raw = client.outgoing_calls(item)
+            except LspError as exc:
+                # 调用关系是增强信息：单次子请求失败只降级这一块，不拖垮整次查询
+                reason = f"调用关系不可用：{exc}"
+                break
+            for entry in _as_list(raw):
+                if not isinstance(entry, dict):
+                    continue
+                peer = entry.get("from") if direction == "in" else entry.get("to")
+                if not isinstance(peer, dict):
+                    continue
+                peer_id = _call_id(peer)
+                if peer_id not in nodes:
+                    if len(nodes) >= limit:
+                        truncated = True
+                        continue
+                    nodes[peer_id] = _call_node(peer, base)
+                edge = (
+                    {"from": peer_id, "to": node_id}
+                    if direction == "in"
+                    else {"from": node_id, "to": peer_id}
+                )
+                if edge not in edges:
+                    edges.append(edge)
+                    if depth + 1 < max_depth:
+                        queue.append((peer, peer_id, depth + 1))
+        return {
+            "root": root_id,
+            "nodes": list(nodes.values()),
+            "edges": edges,
+            "truncated": truncated,
+            "reason": reason,
+        }
+
+    def _code_actions(
+        self,
+        client: LspClient,
+        uri: str,
+        position: dict[str, int],
+        with_edit: bool,
+        limit: int,
+    ) -> dict[str, Any]:
+        zero_width = {"start": position, "end": position}
+        raw = client.code_actions(
+            uri, zero_width, {"diagnostics": [], "triggerKind": 1}
+        )
+        actions: list[dict[str, Any]] = []
+        for index, item in enumerate(_as_list(raw)):
+            if not isinstance(item, dict):
+                continue
+            title = _short_text(item.get("title"), 300)
+            kind = str(item.get("kind") or "")
+            has_edit = isinstance(item.get("edit"), dict)
+            has_command = isinstance(item.get("command"), dict)
+            disabled = item.get("disabled")
+            reason = ""
+            if isinstance(disabled, dict):
+                reason = _short_text(disabled.get("reason")) or "该操作当前不可用"
+            elif not has_edit:
+                reason = (
+                    "该操作需要执行服务端命令，已按安全策略禁用"
+                    if has_command
+                    else "该操作没有可应用的文本编辑"
+                )
+            elif has_command:
+                reason = "已忽略服务端命令，仅应用文本编辑"
+            action = {
+                "id": _action_id(title, kind, index),
+                "title": title,
+                "kind": kind,
+                "kindLabel": _action_kind_label(kind),
+                "hasEdit": has_edit,
+                "isPreferred": bool(item.get("isPreferred")),
+                "disabled": isinstance(disabled, dict),
+                "reason": reason,
+            }
+            if with_edit and has_edit:
+                # 原始 edit 只在预览内部流转，列表端点会把它剥掉
+                action["edit"] = item.get("edit")
+                action["commandIgnored"] = has_command
+            actions.append(action)
+        return {
+            "actions": actions[:limit],
+            "total": len(actions),
+            "truncated": len(actions) > limit,
+        }
+
+    @staticmethod
+    def _limit(config: Any, name: str, default: int, low: int, high: int) -> int:
+        """配置已夹紧，这里再兜一层 —— 测试常直接 `replace()` 注入。"""
+        try:
+            value = int(getattr(config, name, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
 
     # ------------------------------------------------------------------ 进程池
     def _workspace_key(self, config: Any, abs_path: Path) -> str:
@@ -484,6 +1215,435 @@ def _workspace_edit_files(edit: Any) -> list[dict[str, Any]]:
         for uri, edits in grouped.items()
         if edits
     ]
+
+
+def _location_api(
+    path: Path, start: dict[str, Any], end: dict[str, Any], base: Path
+) -> dict[str, Any]:
+    """把 `(path, start, end)` 归一成对前端友好的位置。
+
+    行号保持 **0 基**（会话层统一 +1），`char` 是 LSP 的 0 基 UTF-16 列。
+    以**工作区根**为基准做相对化：跨文件引用若按「当前文件目录」算，
+    兄弟目录会被误判成 outside。
+    """
+    try:
+        rel = str(path.resolve().relative_to(base))
+    except (ValueError, OSError):
+        rel = ""
+    return {
+        "path": rel.replace("\\", "/"),
+        "outside": not rel,
+        "line": _safe_int(start.get("line")),
+        "char": _safe_int(start.get("character")),
+        "endLine": _safe_int(end.get("line")),
+        "endChar": _safe_int(end.get("character")),
+    }
+
+
+def _call_id(item: dict[str, Any]) -> str:
+    """调用节点 id：位置 + 名称指纹。不把名称直接当键（同名不同位置是常态）。"""
+    rng = item.get("selectionRange") or item.get("range") or {}
+    start = rng.get("start") or {}
+    raw = "|".join(
+        [
+            str(item.get("uri") or ""),
+            str(_safe_int(start.get("line"))),
+            str(_safe_int(start.get("character"))),
+            str(item.get("name") or ""),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _call_node(
+    item: dict[str, Any], base: Path, *, root: bool = False
+) -> dict[str, Any]:
+    uri = str(item.get("uri") or "")
+    path = _uri_to_path(uri)
+    rng = item.get("selectionRange") or item.get("range") or {}
+    start = rng.get("start") or {}
+    end = rng.get("end") or {}
+    if path is None:
+        api = {
+            "path": "",
+            "outside": True,
+            "line": _safe_int(start.get("line")),
+            "char": _safe_int(start.get("character")),
+            "endLine": _safe_int(end.get("line")),
+            "endChar": _safe_int(end.get("character")),
+        }
+    else:
+        api = _location_api(path, start, end, base)
+    kind = _safe_int(item.get("kind"))
+    return {
+        "id": _call_id(item),
+        "name": _short_text(item.get("name")),
+        "detail": _short_text(item.get("detail")),
+        "kind": kind,
+        "kindLabel": _SYMBOL_KINDS.get(kind, "符号"),
+        "root": bool(root),
+        **api,
+    }
+
+
+def _action_id(title: str, kind: str, index: int) -> str:
+    """代码操作 id：标题 + 种类 + 序号。标题本身来自外部，只用作指纹输入。"""
+    raw = f"{title}|{kind}|{index}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _action_kind_label(kind: str) -> str:
+    if not kind:
+        return "代码操作"
+    if kind in _ACTION_KIND_LABELS:
+        return _ACTION_KIND_LABELS[kind]
+    for key in sorted(_ACTION_KIND_LABELS, key=len, reverse=True):
+        if kind.startswith(key + "."):
+            return _ACTION_KIND_LABELS[key]
+    return "代码操作"
+
+
+_HIGHLIGHT_KINDS = {1: "read", 2: "write", 3: "text"}
+
+
+def _hover_part(value: Any) -> tuple[str, str]:
+    """把 LSP 的 `MarkupContent` / `MarkedString` / 纯字符串归一成 (kind, text)。"""
+    if isinstance(value, str):
+        # LSP 规定 `MarkedString` 的纯字符串按 markdown 解释。
+        return "markdown", value
+    if isinstance(value, dict):
+        text = value.get("value")
+        if text is None:
+            text = value.get("text")
+        kind = str(value.get("kind") or "")
+        if kind in ("markdown", "plaintext"):
+            return kind, str(text or "")
+        if value.get("language"):
+            return "code", str(text or "")
+        return "plaintext", str(text or "")
+    return "plaintext", str(value or "")
+
+
+def _hover_contents(raw: Any) -> tuple[list[dict[str, str]], int, bool]:
+    """悬停正文归一化。标题段总数如实计数，正文按浮层上限截断。"""
+    if not isinstance(raw, dict):
+        return [], 0, False
+    contents = raw.get("contents")
+    if contents is None:
+        return [], 0, False
+    items = list(contents) if isinstance(contents, (list, tuple)) else [contents]
+    parts: list[dict[str, str]] = []
+    used = 0
+    truncated = False
+    for index, item in enumerate(items):
+        kind, text = _hover_part(item)
+        if not text:
+            continue
+        if index >= _HOVER_PARTS or used >= _HOVER_TOTAL_CHARS:
+            truncated = True
+            break
+        cap = min(_HOVER_PART_CHARS, _HOVER_TOTAL_CHARS - used)
+        if len(text) > cap:
+            text = text[:cap]
+            truncated = True
+        used += len(text)
+        parts.append({"kind": kind, "text": text})
+    return parts, len(items), truncated
+
+
+def _markup_text(value: Any) -> str:
+    """`documentation` 可能是字符串或 `MarkupContent`，统一取正文。"""
+    if isinstance(value, dict):
+        return str(value.get("value") or "")
+    return str(value or "")
+
+
+def _clamp_index(value: Any, high: int) -> int:
+    """越界索引钳到合法区间；空列表恒为 0。"""
+    index = _safe_int(value)
+    if index < 0:
+        return 0
+    return min(index, high) if high > 0 else 0
+
+
+def _signature_result(raw: Any) -> dict[str, Any]:
+    """参数提示归一化：标签可能是字符串，也可能是签名里的 `[start, end]` 区间。"""
+    empty = {
+        "signatures": [],
+        "activeSignature": 0,
+        "activeParameter": 0,
+        "total": 0,
+        "truncated": False,
+    }
+    if not isinstance(raw, dict):
+        return empty
+    material = raw.get("signatures")
+    items = list(material) if isinstance(material, (list, tuple)) else []
+    signatures: list[dict[str, Any]] = []
+    truncated = len(items) > _SIGNATURE_LIMIT
+    for item in items[:_SIGNATURE_LIMIT]:
+        if not isinstance(item, dict):
+            continue
+        raw_label = item.get("label")
+        label = _short_text(raw_label, _SIGNATURE_LABEL_CHARS)
+        if len(str(raw_label or "")) > _SIGNATURE_LABEL_CHARS:
+            truncated = True
+        parameters: list[dict[str, str]] = []
+        raw_parameters = item.get("parameters")
+        if isinstance(raw_parameters, (list, tuple)):
+            if len(raw_parameters) > _SIGNATURE_PARAMS:
+                truncated = True
+            for parameter in raw_parameters[:_SIGNATURE_PARAMS]:
+                if not isinstance(parameter, dict):
+                    continue
+                raw_param_label = parameter.get("label")
+                if (
+                    isinstance(raw_param_label, (list, tuple))
+                    and len(raw_param_label) == 2
+                ):
+                    start = max(0, _safe_int(raw_param_label[0]))
+                    end = max(start, _safe_int(raw_param_label[1]))
+                    param_label = label[start:end]
+                else:
+                    param_label = _short_text(raw_param_label, _SIGNATURE_LABEL_CHARS)
+                documentation = _markup_text(parameter.get("documentation"))
+                if len(documentation) > _SIGNATURE_DOC_CHARS:
+                    documentation = documentation[:_SIGNATURE_DOC_CHARS]
+                    truncated = True
+                parameters.append(
+                    {"label": param_label, "documentation": documentation}
+                )
+        documentation = _markup_text(item.get("documentation"))
+        if len(documentation) > _SIGNATURE_DOC_CHARS:
+            documentation = documentation[:_SIGNATURE_DOC_CHARS]
+            truncated = True
+        signatures.append(
+            {
+                "label": label,
+                "documentation": documentation,
+                "parameters": parameters,
+            }
+        )
+    active_signature = _clamp_index(raw.get("activeSignature"), len(signatures) - 1)
+    active_parameter = 0
+    if signatures:
+        active_parameter = _clamp_index(
+            raw.get("activeParameter"),
+            len(signatures[active_signature]["parameters"]) - 1,
+        )
+    return {
+        "signatures": signatures,
+        "activeSignature": active_signature,
+        "activeParameter": active_parameter,
+        "total": len(items),
+        "truncated": truncated,
+    }
+
+
+def _highlight_ranges(raw: Any, limit: int) -> tuple[list[dict[str, Any]], int, bool]:
+    """同名标记归一化。坐标保持 0 基，行号 +1 在宿主门面统一做。"""
+    items = raw if isinstance(raw, (list, tuple)) else []
+    ranges: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rng = item.get("range") or {}
+        start = rng.get("start") or {}
+        end = rng.get("end") or {}
+        ranges.append(
+            {
+                "line": _safe_int(start.get("line")),
+                "char": _safe_int(start.get("character")),
+                "endLine": _safe_int(end.get("line")),
+                "endChar": _safe_int(end.get("character")),
+                "kind": _HIGHLIGHT_KINDS.get(_safe_int(item.get("kind")), "text"),
+            }
+        )
+    ranges.sort(
+        key=lambda item: (item["line"], item["char"], item["endLine"], item["endChar"])
+    )
+    total = len(ranges)
+    return ranges[:limit], total, total > limit
+
+
+def _short_text(value: Any, limit: int = 200) -> str:
+    """外部文本一律截断后再进内存/界面，避免一条超长标题拖死渲染。"""
+    return str(value or "")[:limit]
+
+
+# ---- 符号补全（M28） -------------------------------------------------------
+# snippet 只做「摘要化」：保留占位符里的示例文本，去掉 `$n` / `${n}` 语法。
+_SNIPPET_BODY = re.compile(r"\$\{\d+:([^}]*)\}")
+_SNIPPET_CHOICE = re.compile(r"\$\{\d+\|([^}]*)\|[^}]*\}")
+_SNIPPET_INDEX = re.compile(r"\$\{\d+\}")
+_SNIPPET_SHORT = re.compile(r"\$\d+")
+_SNIPPET_REST = re.compile(r"\$\{[^}]*\}")
+
+
+def _snippet_to_plain(text: str) -> str:
+    """把 LSP snippet 转成纯文本；不做 tab stop、不展开嵌套占位符。"""
+    value = str(text or "")
+    value = _SNIPPET_BODY.sub(lambda match: match.group(1), value)
+    value = _SNIPPET_CHOICE.sub(lambda match: match.group(1).split(",")[0], value)
+    value = _SNIPPET_INDEX.sub("", value)
+    value = _SNIPPET_SHORT.sub("", value)
+    value = _SNIPPET_REST.sub("", value)
+    return value.replace("\\$", "$").replace("\\}", "}").replace("\\\\", "\\")
+
+
+def _completion_range(value: Any) -> dict[str, int] | None:
+    """把 `Range` 归一成 `{line, char, endLine, endChar}`（0 基，宿主再加 1）。"""
+    if not isinstance(value, dict):
+        return None
+    start = value.get("start")
+    end = value.get("end")
+    if not isinstance(start, dict) or not isinstance(end, dict):
+        return None
+    return {
+        "line": _safe_int(start.get("line")),
+        "char": _safe_int(start.get("character")),
+        "endLine": _safe_int(end.get("line")),
+        "endChar": _safe_int(end.get("character")),
+    }
+
+
+def _completion_doc(value: Any) -> str:
+    """`documentation` 可能是字符串、`MarkupContent` 或字符串数组。"""
+    if isinstance(value, (list, tuple)):
+        return "\n".join(
+            part for part in (_markup_text(item) for item in value) if part
+        )
+    return _markup_text(value)
+
+
+def _completion_item(
+    raw: Any,
+    defaults: dict[str, Any] | None = None,
+    *,
+    include_edits: bool = False,
+) -> dict[str, Any] | None:
+    """单条候选归一化；缺 label 的整项跳过（不拿空行占位）。"""
+    if not isinstance(raw, dict):
+        return None
+    defaults = defaults or {}
+    label = _short_text(raw.get("label"), _COMPLETION_LABEL_CHARS)
+    if not label.strip():
+        return None
+
+    raw_format = raw.get("insertTextFormat")
+    if raw_format is None:
+        raw_format = defaults.get("insertTextFormat")
+    snippet = _safe_int(raw_format or 1) == 2
+
+    insert_text = ""
+    rng: dict[str, int] | None = None
+    edit = raw.get("textEdit")
+    if isinstance(edit, dict):
+        insert_text = str(edit.get("newText") or "")
+        # `InsertReplaceEdit` 优先取 insert 区间；普通 `TextEdit` 取 range。
+        target = edit.get("insert")
+        if not isinstance(target, dict):
+            target = edit.get("range")
+        rng = _completion_range(target)
+    if not insert_text:
+        insert_text = str(raw.get("insertText") or "")
+    if not insert_text:
+        insert_text = label
+    if rng is None:
+        rng = _completion_range(defaults.get("editRange"))
+    if snippet:
+        insert_text = _snippet_to_plain(insert_text)
+
+    tags = raw.get("tags")
+    deprecated = bool(raw.get("deprecated")) or (
+        isinstance(tags, (list, tuple)) and 1 in tags
+    )
+    kind = _safe_int(raw.get("kind"))
+    if kind < 1 or kind > 25:
+        kind = 0
+
+    item: dict[str, Any] = {
+        "label": label,
+        "kind": kind,
+        "detail": _short_text(raw.get("detail"), _COMPLETION_DETAIL_CHARS),
+        "documentation": _short_text(
+            _completion_doc(raw.get("documentation")), _COMPLETION_DOC_CHARS
+        ),
+        "insertText": insert_text,
+        "sortText": _short_text(
+            raw.get("sortText") or label, _COMPLETION_META_CHARS
+        ),
+        "filterText": _short_text(
+            raw.get("filterText") or label, _COMPLETION_META_CHARS
+        ),
+        "deprecated": deprecated,
+        "snippet": snippet,
+    }
+    if rng is not None:
+        item["range"] = rng
+    if include_edits:
+        extra = _completion_text_edits(raw.get("additionalTextEdits"))
+        if extra:
+            item["additionalEdits"] = extra
+    return item
+
+
+def _completion_text_edits(edits: Any) -> list[dict[str, Any]]:
+    """归一化补全候选的 `additionalTextEdits`（M35-E1）。
+
+    `CompletionItem.additionalTextEdits` 按 LSP 规范**只作用于当前文档**，
+    因此这里不处理跨文件；坐标保持 0 基，由宿主转成界面用的 1 基。
+    """
+    out: list[dict[str, Any]] = []
+    for entry in _as_list(edits):
+        if not isinstance(entry, dict):
+            continue
+        rng = _completion_range(entry.get("range"))
+        if rng is None:
+            continue
+        out.append({**rng, "newText": str(entry.get("newText") or "")})
+    return out
+
+
+def _completion_result(
+    raw: Any, limit: int = _COMPLETION_LIMIT, *, include_edits: bool = False
+) -> dict[str, Any]:
+    """补全结果归一化：兼容数组与 `CompletionList`，去重后再截断。"""
+    if isinstance(raw, dict):
+        defaults = raw.get("itemDefaults")
+        defaults = defaults if isinstance(defaults, dict) else {}
+        is_incomplete = bool(raw.get("isIncomplete"))
+        material = _as_list(raw.get("items"))
+    else:
+        defaults = {}
+        is_incomplete = False
+        material = _as_list(raw)
+
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+    for entry in material:
+        item = _completion_item(entry, defaults, include_edits=include_edits)
+        if item is None:
+            continue
+        key = (item["label"], item["kind"], item["insertText"])
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(item)
+    total = len(items)
+    return {
+        "items": items[:limit],
+        "total": total,
+        "truncated": total > limit,
+        "isIncomplete": is_incomplete,
+    }
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _normalize_edits(edits: Any) -> list[dict[str, Any]]:

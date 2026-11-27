@@ -55,6 +55,11 @@ ROUTED_TOOLS: tuple[str, ...] = (
     "write_file",
 )
 
+# 没有 path 参数、但同样要按「当前工作区在哪」分流的工具（M35-A2）。
+# 它们不能靠路径前缀判断，只能看是否处于远程工作区（默认远端根）——
+# 因此单独一份清单，避免把 `ROUTED_TOOLS` 的“路径语义”搅浑。
+ROUTED_COMMAND_TOOLS: tuple[str, ...] = ("run_command",)
+
 
 def _norm(path: object) -> str:
     """把模型可能写出的反斜杠 / 尾斜杠写法收敛成正斜杠无尾斜杠形式。"""
@@ -212,6 +217,31 @@ class RemoteRouter:
             ns_path=ns_path,
         )
 
+    def command_hit(self) -> RouteHit | None:
+        """无路径工具（`run_command` 等）的落点（M35-A2）。
+
+        - 本机模式 → `None`，照旧本地执行；
+        - 远程工作区模式 → 默认连接。连接不在清单里时**报错而不是回退本地**：
+          把命令打到本机，最坏情况是在错误的机器上执行了本该远端的操作。
+        """
+        if not self.default_conn:
+            return None
+        store = self.store()
+        if self.default_conn not in store.names():
+            available = "、".join(f"`{name}`" for name in store.names()) or "（无）"
+            raise ToolError(
+                f"当前远程工作区指向的连接 {self.default_conn!r} 已不在清单里，"
+                "已拒绝回退到本机执行。\n"
+                f"  可用连接：{available}\n"
+                "  请在「切换工作区 → 远程目录」里另选一个远端目录。"
+            )
+        return RouteHit(
+            connection=self.default_conn,
+            sub=self.default_sub,
+            rel_to_root="",
+            ns_path=self.default_ns,
+        )
+
     def describe(self) -> str:
         """当前可用的命名空间根清单（提示词与错误消息共用同一口径）。
 
@@ -251,18 +281,27 @@ def routed_specs(
     specs: list["ToolSpec"],
     *,
     arms: dict[str, Any] | None = None,
+    command_arms: dict[str, Any] | None = None,
 ) -> list["ToolSpec"]:
     """把可路由的同名 spec 换成路由壳，其余原样返回（**顺序不变**）。
 
-    `arms` 缺省取 `tools/remote.py::ROUTE_ARMS`（远端臂的实现在那里，本模块
-    只负责选臂 —— 这样「留底 / 补丁引擎 / 写回」的实现只有一份）。
+    `arms` 缺省取 `tools/remote.py::ROUTE_ARMS`，`command_arms` 缺省取同文件的
+    `COMMAND_ARMS`（远端臂的实现在那里，本模块只负责选臂 —— 这样「留底 / 补丁
+    引擎 / 写回」的实现只有一份）。
     """
-    if arms is None:
-        from ..tools.remote import ROUTE_ARMS  # 延迟导入：避免 tools ↔ remote 模块级成环
+    if arms is None or command_arms is None:
+        from ..tools.remote import COMMAND_ARMS, ROUTE_ARMS  # 延迟导入：避免模块级成环
 
-        arms = ROUTE_ARMS
+        if arms is None:
+            arms = ROUTE_ARMS
+        if command_arms is None:
+            command_arms = COMMAND_ARMS
     out: list["ToolSpec"] = []
     for spec in specs:
+        cmd_arm = command_arms.get(spec.name)
+        if cmd_arm is not None:
+            out.append(_command_shell(spec, cmd_arm))
+            continue
         arm = arms.get(spec.name)
         out.append(_shell(spec, arm) if arm is not None else spec)
     return out
@@ -337,4 +376,73 @@ def _shell(spec: "ToolSpec", arm: Any) -> "ToolSpec":
     )
 
 
-__all__ = ["ROUTED_TOOLS", "RemoteRouter", "routed_specs"]
+def _command_shell(spec: "ToolSpec", arm: Any) -> "ToolSpec":
+    """无路径工具的路由壳（M35-A2）：按「是否处于远程工作区」选臂。
+
+    与 `_shell` 的区别只有选臂方式：没有 `args["path"]` 可看，因此不看前缀，
+    只看 `RemoteRouter.command_hit()`。本机模式返回 `None`，行为与未启用远端时
+    完全一致。
+    """
+    from ..tools.base import ToolPreview, ToolSpec  # 延迟导入（同上）
+    from ..sandbox import Risk
+
+    def choose(ctx: Any) -> RouteHit | None:
+        router = getattr(ctx, "remote_router", None)
+        if router is None:
+            return None
+        return router.command_hit()
+
+    def handler(ctx: Any, args: dict):
+        hit = choose(ctx)
+        if hit is None:
+            return spec.handler(ctx, args)
+        return arm.handler(ctx, args, hit)
+
+    def assessor(ctx: Any, args: dict):
+        try:
+            hit = choose(ctx)
+        except ToolError as exc:
+            # 远端工作区指向的连接失效 → 拒绝，绝不回退本机执行。
+            return Risk.DENY, str(exc)
+        if hit is None:
+            return spec.assess(ctx, args)
+        return arm.assessor(ctx, args, hit)
+
+    def previewer(ctx: Any, args: dict):
+        hit = choose(ctx)
+        if hit is None:
+            return spec.preview(ctx, args)
+        if arm.previewer is not None:
+            return arm.previewer(ctx, args, hit)
+        command = str(args.get("command", ""))
+        summary = f"远端 {hit.connection}: {command[:120]}"
+        return ToolPreview(
+            kind="json",
+            body=json.dumps(args, ensure_ascii=False, indent=2),
+            summary=summary,
+        )
+
+    def drafter(ctx: Any, args: dict):
+        try:
+            hit = choose(ctx)
+        except ToolError:
+            return ()
+        if hit is None:
+            return spec.draft(ctx, args)
+        if arm.drafter is None:
+            return ()
+        return arm.drafter(ctx, args, hit)
+
+    return ToolSpec(
+        name=spec.name,
+        description=spec.description,
+        parameters=spec.parameters,
+        handler=handler,
+        risk=spec.risk,
+        assessor=assessor,
+        previewer=previewer,
+        drafter=drafter,
+    )
+
+
+__all__ = ["ROUTED_COMMAND_TOOLS", "ROUTED_TOOLS", "RemoteRouter", "routed_specs"]

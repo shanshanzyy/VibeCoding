@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import posixpath
@@ -47,6 +48,43 @@ from .errors import RemoteError
 
 # 输出截断上限。远端输出同样会进模型上下文，必须有界。
 MAX_OUTPUT_CHARS = 40_000
+
+# 远端候选筛选脚本（正则模式）。查询词经 base64 作为 argv 传入，
+# **绝不拼进脚本正文** —— 否则一个含引号的正则就能改写远端要执行的代码。
+# 脚本只负责「列出可能命中的文件」；命中行/列号/上下文由本机复核生成。
+_SEARCH_SCRIPT = r'''
+import base64, os, re, sys
+root = os.getcwd()
+pattern = base64.b64decode(sys.argv[1]).decode("utf-8")
+flags = re.IGNORECASE if sys.argv[2] == "1" else 0
+limit = int(sys.argv[3])
+skip = set(filter(None, sys.argv[4].split(",")))
+max_bytes = int(sys.argv[5])
+rx = re.compile(pattern, flags)
+count = 0
+for base, dirs, files in os.walk(root):
+    dirs[:] = [d for d in dirs if d not in skip]
+    for name in files:
+        path = os.path.join(base, name)
+        try:
+            if os.path.islink(path) or os.path.getsize(path) > max_bytes:
+                continue
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if b"\x00" in data[:2048]:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("utf-8", "replace")
+        if rx.search(text):
+            print(os.path.relpath(path, root).replace(os.sep, "/"))
+            count += 1
+            if count >= limit:
+                sys.exit(0)
+'''
 
 # --------------------------------------------------------------------------
 # 端口转发（P3 / ADR-040）
@@ -80,7 +118,7 @@ p KERNEL "$(uname -r 2>/dev/null || printf '?')"
 p USER "$(id -un 2>/dev/null || printf '?')"
 p PWD "$PWD"
 p SHELL "${SHELL:-?}"
-for c in git python3 grep find realpath sha256sum shasum base64 mktemp stat head ls cat mv wc test; do
+for c in git python3 grep find realpath sha256sum shasum base64 mktemp stat head ls cat mv wc test timeout; do
   if command -v "$c" >/dev/null 2>&1; then p "HAS_$c" 1; else p "HAS_$c" 0; fi
 done
 if command -v git >/dev/null 2>&1; then
@@ -191,6 +229,11 @@ class Capabilities:
         return self.stat_gnu or self.stat_bsd
 
     @property
+    def has_timeout(self) -> bool:
+        """远端是否有 coreutils `timeout`。有它超时才能连带终止进程树。"""
+        return self.raw.get("HAS_timeout") == "1"
+
+    @property
     def degraded(self) -> list[str]:
         """可读的降级项列表。空列表 = 全能力可用。
 
@@ -210,6 +253,9 @@ class Capabilities:
             items.append("远端无 python3：结构化操作退化为 POSIX 工具解析")
         if not self.root_writable:
             items.append("工作区目录不可写：写操作会失败，请检查远端权限")
+        # raw 为空表示「还没探测」，不是「没有」—— 探测过才谈降级。
+        if self.raw and not self.has_timeout:
+            items.append("远端无 timeout：命令超时只能断开本机连接，进程树可能残留")
         return items
 
     def describe(self) -> str:
@@ -393,6 +439,7 @@ class SSHTransport:
                 f"远端执行超过 {timeout} 秒被终止（{self.conn.display}）。\n"
                 "  建议：把长任务拆小，或提高该连接的 command_timeout（上限 3600）。",
                 kind="transport",
+                timed_out=True,
             ) from None
 
         result = RemoteResult(
@@ -434,6 +481,7 @@ class SSHTransport:
             raise RemoteError(
                 f"远端读取超过 {timeout} 秒被终止（{self.conn.display}）。",
                 kind="transport",
+                timed_out=True,
             ) from None
 
         duration = time.monotonic() - started
@@ -465,16 +513,25 @@ class SSHTransport:
         cwd: str | None = None,
         timeout: int | None = None,
         stdin_bytes: bytes | None = None,
+        kill_tree: bool = False,
     ) -> RemoteResult:
         """在远端执行 argv（逐项引号包裹，不经过远端 shell 的解析语义）。
 
         注意：远端侧**无法完全避开 shell** —— ssh 协议本身就是把一个命令字符串
         交给远端登录 shell。我们能做的是把每个参数 `shlex.quote` 后拼装，
         使 shell 只做「按空白切分并去引号」，等价于 argv 传参。
+
+        `kill_tree=True` 时，若远端有 coreutils `timeout`，就在远端再包一层
+        `timeout -k 5 <N>s`：本地超时只会杀掉 ssh 客户端，远端命令可能变成孤儿；
+        远端这一层负责连带终止它的进程组。没有 `timeout` 时如实降级
+        （见 `Capabilities.degraded`），不假装能杀干净。
         """
+        wait = timeout or self.conn.command_timeout
+        if kill_tree and self.capabilities().has_timeout:
+            argv = ["timeout", "-k", "5", f"{int(wait)}s", *argv]
         return self._invoke(
             self._wrap_cwd(argv, cwd=cwd),
-            timeout=timeout or self.conn.command_timeout,
+            timeout=wait,
             stdin_bytes=stdin_bytes,
         )
 
@@ -703,6 +760,21 @@ class SSHTransport:
     def is_dir(self, path: str) -> bool:
         return self.run(["test", "-d", path]).returncode == 0
 
+    def is_symlink(self, path: str) -> bool:
+        """是否符号链接。`test -L` 是 POSIX 必备，不依赖 stat，因此恒可用。
+
+        协作落盘要拿它挡住「目标是软链」的覆盖：写穿软链会改到工作区外的文件。
+        """
+        return self.run(["test", "-L", path]).returncode == 0
+
+    def makedirs(self, path: str, *, timeout: int | None = None) -> None:
+        """递归创建目录（`mkdir -p`）。已存在也成功，可安全重试。"""
+        result = self.run(
+            ["mkdir", "-p", "--", path], timeout=timeout or self.conn.command_timeout
+        )
+        if result.returncode != 0:
+            self._raise_remote_failure(result, what=f"创建远端目录 {path}")
+
     def _mode_of(self, path: str) -> str | None:
         caps = self.capabilities()
         if caps.stat_gnu:
@@ -815,6 +887,96 @@ class SSHTransport:
         if result.returncode not in (0, 1):  # 1 = 无匹配，是正常结果
             self._raise_remote_failure(result, what=f"检索 {path}")
         return _truncate_lines(result, max_hits)
+
+    def grep_files(
+        self,
+        pattern: str,
+        *,
+        path: str,
+        fixed: bool = True,
+        ignore_case: bool = False,
+        max_files: int = 2000,
+        timeout: int | None = None,
+    ) -> list[str]:
+        """按文件列候选（`grep -rl`），返回**远端绝对路径**清单。
+
+        与 `grep()` 的区别：只要文件名，不要行文本 —— 调用方会再本地读文件、
+        用同一份 Python 正则复核，命中行与列号不依赖 grep 的输出格式。
+        `-F` 用于字面量（语义绝对一致）；`-E` 只在正则模式且远端没有 python3 时兜底。
+        rc=1 是「无匹配」，不是失败。
+
+        `-s`（--no-messages）+ 容忍 rc=2：工作区里任何**不可读**的文件/目录
+        （家目录下的 Trash、他人私有目录等）都会让 grep 退出码变成 2，但已扫过的
+        文件照常输出候选。本机搜索对读失败文件是「跳过」，远端必须同一口径 ——
+        否则只要有一处权限不足，整次搜索就报错，等于搜索功能不可用。
+        """
+        from ..tools.base import DEFAULT_IGNORED_DIRS  # 延迟导入：避免 tools↔remote 成环
+
+        argv = ["grep", "-rl", "-I", "-s", "-F" if fixed else "-E"]
+        if ignore_case:
+            argv.append("-i")
+        for name in DEFAULT_IGNORED_DIRS:
+            argv += ["--exclude-dir", name]
+        argv += ["-e", pattern, path]
+        result = self.run(argv, timeout=timeout or self.conn.command_timeout)
+        if result.returncode == 1:
+            return []
+        # rc=2 是「部分文件读不了」的正常噪声（已用 -s 静音）：候选照收，不整次失败。
+        if result.returncode not in (0, 2):
+            self._raise_remote_failure(result, what=f"检索 {path}")
+        found: list[str] = []
+        for line in result.stdout.splitlines():
+            candidate = line.strip()
+            if not candidate or candidate in found:
+                continue
+            found.append(candidate)
+            if len(found) >= max_files:
+                break
+        return found
+
+    def python_search(
+        self,
+        pattern: str,
+        *,
+        path: str,
+        ignore_case: bool = False,
+        max_files: int = 2000,
+        timeout: int | None = None,
+    ) -> list[str]:
+        """用远端 python3 按 `re` 精确筛候选，返回**相对工作区的路径**清单。
+
+        为什么正则模式优先走它：POSIX `grep -E` 与 Python `re` 的语法并不等价
+        （`\\d`、`\\b`、前后瞻等写法在 grep 里可能直接报错或语义不同），
+        拿 grep 当前置筛选会出现「Python 能匹配、grep 却漏掉」的假阴性。
+        脚本只打印候选文件，命中行仍由本机复核。
+
+        查询词以 base64 走 argv，脚本正文是一个固定常量 —— 查询内容无法改写脚本。
+        """
+        from ..tools.base import DEFAULT_IGNORED_DIRS, MAX_SCAN_BYTES
+
+        encoded = base64.b64encode(pattern.encode("utf-8")).decode("ascii")
+        argv = [
+            "python3",
+            "-c",
+            _SEARCH_SCRIPT,
+            encoded,
+            "1" if ignore_case else "0",
+            str(max_files),
+            ",".join(DEFAULT_IGNORED_DIRS),
+            str(MAX_SCAN_BYTES),
+        ]
+        result = self.run(argv, cwd=path, timeout=timeout or self.conn.command_timeout)
+        if result.returncode != 0:
+            self._raise_remote_failure(result, what=f"检索 {path}")
+        found: list[str] = []
+        for line in result.stdout.splitlines():
+            candidate = line.strip()
+            if not candidate or candidate in found:
+                continue
+            found.append(candidate)
+            if len(found) >= max_files:
+                break
+        return found
 
     # ------------------------------------------------------------------ 收尾
     def close(self) -> None:

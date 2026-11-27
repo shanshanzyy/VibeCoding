@@ -28,6 +28,7 @@ const {
   readPending,
   clearPending,
   stagingVersion,
+  findPreviousInstaller,
 } = require('./update');
 
 /* ------------------------------------------------- 壳专有能力的窄桥（W1）
@@ -183,6 +184,7 @@ ipcMain.handle('vibe:update-apply', async (_event, stagingPath) => {
   return applyStaging({
     stagingPath: target,
     pendingFile: PENDING_PATH,
+    previousDir: PREVIOUS_DIR,
     fromVersion: backend?.version || '',
     app, // 装完立刻退出自己，把 exe 让给安装器
     backend, // 先停后端子进程树（Windows 同步 taskkill，放掉文件句柄）
@@ -195,14 +197,19 @@ async function kernelGet(pathname) {
   const base = new URL(backend.url);
   const target = new URL(pathname, base.origin);
   const token = base.searchParams.get('token') || '';
-  if (token) target.searchParams.set('token', token);
+  // M35-H2：令牌只走请求头，不再拼进 URL。
   const res = await fetch(target, { headers: token ? { 'X-Vibe-Token': token } : {} });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
-/** 启动时的「未决安装」核对：上次 spawn 安装器后壳就退出了，这里读 marker 判断装成没成。 */
+/** 启动时的「未决安装」核对：上次 spawn 安装器后壳就退出了，这里读 marker 判断装成没成。
+ *
+ * 装成了就只报结果；没装成则给两条**用户主动点**的路：用还在的安装包重试，
+ * 或用安装前留存的上一版安装包回退。绝不自动降级 —— 自动回退会把「新版本已经
+ * 写过的用户数据」搅乱，这属于用户的决定（ADR-011 同一纪律）。
+ */
 async function notifyPendingUpdate() {
   const pending = readPending(PENDING_PATH);
   if (!pending) return;
@@ -212,13 +219,119 @@ async function notifyPendingUpdate() {
   // 有 fromVersion 就按「版本变了没」判定；没有就退化为「读到了 marker 就算装过」。
   const changed = from ? Boolean(current && current !== from) : Boolean(want);
   clearPending(PENDING_PATH);
-  await dialog.showMessageBox(mainWindow, {
-    type: changed ? 'info' : 'warning',
+
+  if (changed) {
+    await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '更新结果',
+      message: `已更新到 v${current}`,
+      detail: `上次尝试安装 v${want || from}，当前版本 ${current}。`,
+    });
+    return;
+  }
+
+  const retryPath =
+    typeof pending.stagingPath === 'string' && isStagingPathValid(pending.stagingPath)
+      ? pending.stagingPath
+      : '';
+  const previous = findPreviousInstaller(PREVIOUS_DIR);
+  // 「版本没变」说明这次安装根本没成，当前仍是旧版 —— 此时上一版安装包通常等于
+  // 当前版本，装回去没有意义，所以只有**不同版本**才给回退入口（重试才是主路径）。
+  const rollback = previous && stagingVersion(previous) !== current ? previous : '';
+  const actions = [];
+  if (retryPath) actions.push('重新安装');
+  if (rollback) actions.push(`回退到 v${stagingVersion(rollback)}`);
+  actions.push('关闭');
+  const closeId = actions.length - 1;
+
+  const detailLines = [`上次尝试安装 v${want || '新版本'}，但当前仍是 v${current || '未知'}。`];
+  detailLines.push(
+    retryPath ? `安装包仍在：${retryPath}` : '安装包已被清理，可在界面顶部重新下载。'
+  );
+  if (rollback) detailLines.push(`上一版安装包：${rollback}`);
+
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
     title: '更新结果',
-    message: changed ? `已更新到 v${current}` : '更新没有生效',
-    detail: changed
-      ? `上次尝试安装 v${want || from}，当前版本 ${current}。`
-      : `上次尝试安装 v${want || '新版本'}，但当前仍是 v${current || '未知'}。可以重新在界面里触发更新。`,
+    message: '更新没有生效',
+    detail: detailLines.join('\n'),
+    buttons: actions,
+    defaultId: 0,
+    cancelId: closeId,
+    noLink: true,
+  });
+  if (response === closeId) return;
+
+  const chosen = actions[response] || '';
+  if (chosen === '重新安装' && retryPath) {
+    applyStaging({
+      stagingPath: retryPath,
+      pendingFile: PENDING_PATH,
+      previousDir: PREVIOUS_DIR,
+      fromVersion: current,
+      toVersion: want,
+      app,
+      backend,
+    });
+    return;
+  }
+  if (rollback && chosen.startsWith('回退到')) {
+    applyStaging({
+      stagingPath: rollback,
+      pendingFile: PENDING_PATH,
+      fromVersion: current,
+      toVersion: stagingVersion(rollback),
+      app,
+      backend,
+    });
+  }
+}
+
+/** 用户主动回退到上一版：只在「新版装上了但不好用」时才有意义。
+ *
+ * 与失败对话框的区别：那里当前仍是旧版，重试才是主路径；这里当前已是新版，
+ * 用安装前留存的上一版安装包退回去。降级同样只由用户点击触发（ADR-011）。
+ */
+async function rollbackToPreviousVersion() {
+  const current = String(backend?.version || '');
+  const previous = findPreviousInstaller(PREVIOUS_DIR);
+  if (!previous) {
+    await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '回滚',
+      message: '没有可回退的版本',
+      detail: `没找到上一版安装包（${PREVIOUS_DIR}）。`,
+    });
+    return;
+  }
+  const target = stagingVersion(previous);
+  if (target === current) {
+    await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '回滚',
+      message: `已经是 v${current}`,
+      detail: '上一版安装包与当前版本相同，无需回退。',
+    });
+    return;
+  }
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    title: '回滚',
+    message: `回退到 v${target}？`,
+    detail: `当前 v${current}。回退会重新安装 v${target}，应用将重启。\n安装包：${previous}`,
+    buttons: ['回退', '取消'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (response !== 0) return;
+  applyStaging({
+    stagingPath: previous,
+    pendingFile: PENDING_PATH,
+    fromVersion: current,
+    toVersion: target,
+    app,
+    backend,
   });
 }
 
@@ -285,6 +398,8 @@ const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
  * ~/.vibe/updates：它是「壳发起的这次安装」的记账，属于壳的职责；安装这件事
  * 内核既不知道也不该知道（内核永不执行安装）。 */
 const PENDING_PATH = path.join(app.getPath('userData'), 'update', 'pending.json');
+// 上一版安装包（失败时的退路）。与 pending 同目录，卸载时一并被带走。
+const PREVIOUS_DIR = path.join(app.getPath('userData'), 'update', 'previous');
 
 const DEFAULT_CONFIG = {
   // 留空表示自动探测
@@ -533,6 +648,12 @@ function buildMenu() {
           // 手动检查更新（M9）：转发内核 check?auto=0，把结论在本壳里呈现给用户。
           label: '检查更新',
           click: () => { checkForUpdates({ auto: false }).catch(() => {}); },
+        },
+        {
+          // 回退（M16 P4）：安装前留存的上一版安装包。没有留存时点开只会说明这一点。
+          label: '回滚到上一版…',
+          visible: fs.existsSync(PREVIOUS_DIR),
+          click: () => { rollbackToPreviousVersion().catch(() => {}); },
         },
         { type: 'separator' },
         {

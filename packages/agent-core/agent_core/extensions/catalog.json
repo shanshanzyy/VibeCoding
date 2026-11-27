@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "extensions": [
+    {
+      "id": "filesystem",
+      "name": "Filesystem",
+      "description": "在指定目录内读写文件（受目录参数约束）。",
+      "publisher": "Model Context Protocol",
+      "homepage": "https://github.com/modelcontextprotocol/servers",
+      "license": "MIT",
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "languages": [],
+      "risk_note": "外部进程可在参数目录内读写文件；每次调用仍恒 REVIEW。"
+    },
+    {
+      "id": "sqlite",
+      "name": "SQLite",
+      "description": "对本地 SQLite 数据库执行查询与结构查看。",
+      "publisher": "Model Context Protocol",
+      "homepage": "https://github.com/modelcontextprotocol/servers",
+      "license": "MIT",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "./data.db"],
+      "languages": [],
+      "risk_note": "可修改指定数据库文件；每次调用仍恒 REVIEW。"
+    },
+    {
+      "id": "git",
+      "name": "Git",
+      "description": "读取仓库状态、提交历史与差异。",
+      "publisher": "Model Context Protocol",
+      "homepage": "https://github.com/modelcontextprotocol/servers",
+      "license": "MIT",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "."],
+      "languages": [],
+      "risk_note": "只读为主，但仓库路径由本机配置决定；每次调用仍恒 REVIEW。"
+    },
+    {
+      "id": "fetch",
+      "name": "Fetch",
+      "description": "抓取网页并转成模型可读文本。",
+      "publisher": "Model Context Protocol",
+      "homepage": "https://github.com/modelcontextprotocol/servers",
+      "license": "MIT",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-fetch"],
+      "languages": [],
+      "risk_note": "会访问网络；结果按不可信数据处理，每次调用仍恒 REVIEW。"
+    }
+  ]
+}

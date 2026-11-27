@@ -6,6 +6,7 @@
 """
 
 from .profile import (
+    AgentBackend,
     AgentProfile,
     AgentProfileError,
     readonly_tool_names,
@@ -14,6 +15,7 @@ from .profile import (
 from .store import AgentStore, default_store_path, store_path_for
 
 __all__ = [
+    "AgentBackend",
     "AgentProfile",
     "AgentProfileError",
     "AgentStore",

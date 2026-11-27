@@ -122,6 +122,44 @@ def load_servers(path: str | Path) -> list[McpServerConfig]:
     return servers
 
 
+def _raw_entry_count(path: str | Path) -> int | None:
+    """数一份 MCP 配置里的**原始条目数**（含不合法条目）。读不到返回 None。"""
+    file_path = Path(path)
+    if not file_path.is_file():
+        return 0
+    try:
+        raw = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, list):
+        return len(raw)
+    if isinstance(raw, dict):
+        for key in ("mcpServers", "servers"):
+            value = raw.get(key)
+            if isinstance(value, dict):
+                return len(value)
+            if isinstance(value, list):
+                return len(value)
+        return 0
+    return None
+
+
+def load_servers_strict(path: str | Path) -> list[McpServerConfig]:
+    """读取 MCP 配置，但**任何不合法条目 → 整份拒绝**（写前校验专用）。
+
+    `load_servers()` 的纪律是「坏条目跳过、不拖垮其余」；写入侧不能这样 ——
+    把跳过坏条目后的结果写回去，等于**静默删除**用户手写的配置。所以这里
+    额外比对「原始条目数 vs 解析出的数」，只要不一致就抛 `McpError`。
+    """
+    servers = load_servers(path)
+    raw_count = _raw_entry_count(path)
+    if raw_count is not None and raw_count != len(servers):
+        raise McpError(
+            "MCP 配置含不合法条目，已拒绝写入（避免覆盖用户配置）；请先在 MCP 面板修正"
+        )
+    return servers
+
+
 def _to_server(fallback_name: str, item: dict[str, Any]) -> McpServerConfig | None:
     name = str(item.get("name") or fallback_name or "").strip()
     if not name:

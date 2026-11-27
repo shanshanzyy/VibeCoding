@@ -31,6 +31,7 @@ from .httpd import AppContext
 from .ids import new_id
 from .policy import PolicyService
 from .release_keys import default_key_path
+from .client_tasks import ClientTaskService
 from .releases import ReleaseService
 from .store import open_store
 
@@ -134,6 +135,10 @@ def build_app(
     # 只有真正 publish / public_key 时才读或生成。文件缺失时这里先给一条提示。
     release_key_path = default_key_path(config.data_dir)
     app.releases = ReleaseService(store=store, clock=clock, key_path=release_key_path)
+    # --- 任务下发 ---
+    # 业务规则（设备归属、状态机、摘要截断）全在 ClientTaskService 里，
+    # 这里只做装配，和 releases 保持同一种形状。
+    app.client_tasks = ClientTaskService(store=store, clock=clock)
     if not release_key_path.exists():
         log.warning(
             "尚未发现发布签名密钥（%s）。首次发布客户端版本时会自动生成一份 —— "

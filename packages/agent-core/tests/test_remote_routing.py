@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -27,8 +28,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_core.config import Config  # noqa: E402
 from agent_core.errors import ToolError  # noqa: E402
 from agent_core.remote.connection import RemoteConnection  # noqa: E402
-from agent_core.remote.routing import ROUTED_TOOLS, RemoteRouter, routed_specs  # noqa: E402
-from agent_core.remote.store import RemoteStore  # noqa: E402
+from agent_core.remote.routing import (  # noqa: E402
+    ROUTED_COMMAND_TOOLS,
+    ROUTED_TOOLS,
+    RemoteRouter,
+    routed_specs,
+)
+from agent_core.remote.store import RemoteStore, store_path_for  # noqa: E402
 from agent_core.sandbox import Risk  # noqa: E402
 from agent_core.tools import build_default_registry  # noqa: E402
 from agent_core.tools.base import ToolPreview, ToolResult, ToolSpec  # noqa: E402
@@ -198,6 +204,13 @@ class RoutedSpecsShapeTest(unittest.TestCase):
         from agent_core.tools.remote import ROUTE_ARMS
 
         self.assertEqual(tuple(ROUTE_ARMS), ROUTED_TOOLS)
+
+    def test_command_arms_are_separate_from_path_routing(self) -> None:
+        """`run_command` 没有 path，不能混进按前缀选臂的清单（M35-A2）。"""
+        from agent_core.tools.remote import COMMAND_ARMS
+
+        self.assertEqual(tuple(COMMAND_ARMS), ROUTED_COMMAND_TOOLS)
+        self.assertFalse(set(COMMAND_ARMS) & set(ROUTED_TOOLS))
 
 
 class ShellSelectionTest(unittest.TestCase):
@@ -434,6 +447,137 @@ class ReservedPrefixTest(unittest.TestCase):
             guard.check_read("@remote/devbox/a.py")
         self.assertEqual(caught.exception.kind, "reserved_ns")
         self.assertIn("保留命名空间", str(caught.exception))
+
+
+class CommandEndToEndTest(unittest.TestCase):
+    """标准 `run_command` 在远程工作区模式下改走远端臂（M35-A2）。"""
+
+    def setUp(self) -> None:
+        from agent_core.audit import AuditLog
+        from agent_core.sandbox import CommandGuard, PathGuard
+        from agent_core.tools.base import ToolContext
+        from tests.test_remote import FakeTransport
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ws = Path(self._tmp.name).resolve()
+        (self.ws / ".vibe").mkdir()
+        self.config = Config.load(
+            self.ws,
+            remote_enabled=True,
+            remote_workspace="@remote/devbox",
+            session_id="testsess",
+            audit_enabled=True,
+        )
+        self.store = RemoteStore.load(store_path_for(self.config))
+        self.store.upsert(make_conn(allow_write=True, allow_shell=True))
+
+        self.transport = FakeTransport({})
+        self._patch = mock.patch(
+            "agent_core.remote.workspace.transport_for", lambda conn: self.transport
+        )
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+
+        self.router = RemoteRouter(self.config)
+        self.ctx = ToolContext(
+            config=self.config,
+            paths=PathGuard(self.ws),
+            commands=CommandGuard(self.ws, allow_network=False),
+            audit=AuditLog(
+                self.config.audit_path, session_id="testsess", enabled=True
+            ),
+            remote_router=self.router,
+        )
+        self.registry = build_default_registry(lsp=False, remote=True)
+
+    def _local_ctx(self):
+        from agent_core.audit import AuditLog
+        from agent_core.sandbox import CommandGuard, PathGuard
+        from agent_core.tools.base import ToolContext
+
+        config = Config.load(
+            self.ws, remote_enabled=True, session_id="testsess", audit_enabled=False
+        )
+        return ToolContext(
+            config=config,
+            paths=PathGuard(self.ws),
+            commands=CommandGuard(self.ws, allow_network=False),
+            audit=AuditLog(config.audit_path, session_id="testsess", enabled=False),
+            remote_router=RemoteRouter(config),
+        )
+
+    def test_local_mode_keeps_local_risk(self) -> None:
+        spec = self.registry.get("run_command")
+        assert spec is not None
+        risk, _ = spec.assess(self._local_ctx(), {"command": "git status"})
+        self.assertEqual(risk, Risk.SAFE)
+
+    def test_remote_workspace_forces_review(self) -> None:
+        """只读命令在本地免审批，在远端也必须 REVIEW（A2 的 DoD）。"""
+        spec = self.registry.get("run_command")
+        assert spec is not None
+        risk, reason = spec.assess(self.ctx, {"command": "git status"})
+        self.assertEqual(risk, Risk.REVIEW)
+        self.assertIn("devbox", reason)
+
+    def test_remote_handler_runs_and_audits(self) -> None:
+        from agent_core.remote.transport import RemoteResult
+
+        self.transport.run = lambda argv, **kw: RemoteResult(0, "ok\n", "", 0.02)
+        result = self.registry.execute(self.ctx, "run_command", {"command": "git status"})
+        self.assertTrue(result.ok, result.content)
+        self.assertIn("devbox", result.content)
+        self.assertEqual(result.meta["connection"], "devbox")
+        self.assertTrue(result.meta["remote"])
+
+        rows = [
+            json.loads(line)
+            for line in Path(self.config.audit_path).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        events = [row for row in rows if row.get("event") == "remote.exec"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["exit_code"], 0)
+        self.assertGreaterEqual(events[0]["output_chars"], 2)
+
+    def test_missing_connection_is_refused_not_run_locally(self) -> None:
+        """连接失效时宁可报错，也不能把命令打到本机。"""
+        from agent_core.audit import AuditLog
+        from agent_core.sandbox import CommandGuard, PathGuard
+        from agent_core.tools.base import ToolContext
+
+        config = Config.load(
+            self.ws,
+            remote_enabled=True,
+            remote_workspace="@remote/ghost",
+            session_id="testsess",
+            audit_enabled=False,
+        )
+        ctx = ToolContext(
+            config=config,
+            paths=PathGuard(self.ws),
+            commands=CommandGuard(self.ws, allow_network=False),
+            audit=AuditLog(config.audit_path, session_id="testsess", enabled=False),
+            remote_router=RemoteRouter(config),
+        )
+        spec = self.registry.get("run_command")
+        assert spec is not None
+        risk, reason = spec.assess(ctx, {"command": "git status"})
+        self.assertEqual(risk, Risk.DENY)
+        self.assertIn("不在清单", reason)
+        # 执行层也必须拒绝：不能因为审批被绕过就把命令打到本机。
+        result = self.registry.execute(ctx, "run_command", {"command": "git status"})
+        self.assertFalse(result.ok)
+        self.assertIn("不在清单", result.content)
+
+    def test_shell_disabled_is_denied(self) -> None:
+        self.store.upsert(make_conn(allow_write=True, allow_shell=False))
+        spec = self.registry.get("run_command")
+        assert spec is not None
+        risk, reason = spec.assess(self.ctx, {"command": "git status"})
+        self.assertEqual(risk, Risk.DENY)
+        self.assertIn("allow_shell", reason)
 
 
 if __name__ == "__main__":

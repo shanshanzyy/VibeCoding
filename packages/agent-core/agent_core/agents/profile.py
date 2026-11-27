@@ -12,8 +12,12 @@
 3. 整份文件 ≤ 256 KB，避免把工作区当提示词仓库。
 
 v1 刻意**不支持**每个档案配独立模型 / 端点 / API Key：那会把密钥与出网点
-从一个变成 N 个，与 ADR-006（正文不出机）冲突。所有 Agent 共用当前会话的
+从一个变成 N 个，与 ADR-006（正文不出机）冲突。所有内置发言者共用当前会话的
 `client`，差异只体现在提示词与工具集上。
+
+M34-A 起允许档案用 `backend` 指向一条**本机 CLI 连接**（见 `backends.py`）：
+外部智能体以自己的进程发言，档案里只存连接 id，命令与参数仍由用户维护在
+`agent-backends.json`，不会因为改一条档案就变成任意命令执行。
 """
 
 from __future__ import annotations
@@ -31,9 +35,49 @@ MAX_FILE_BYTES = 256 * 1024
 # 档案 id 由本机生成（uuid hex 前 12 位），也允许手写一个稳定标识。
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
+# 发言后端（M34-A）：builtin = 当前会话模型；cli = 外部进程（见 backends.py）。
+BACKEND_KINDS = ("builtin", "cli")
+
 
 class AgentProfileError(ValueError):
     """档案不合法，或档案文件坏掉。"""
+
+
+@dataclass(frozen=True)
+class AgentBackend:
+    """档案绑定的发言后端。
+
+    `ref` 只指向 `<workspace>/.vibe/agent-backends.json` 里的一条连接，
+    **不存命令、参数或密钥** —— 档案是用户配置，不该成为执行入口。
+    """
+
+    kind: str = "builtin"
+    ref: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {"kind": self.kind, "ref": self.ref}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "AgentBackend":
+        if not isinstance(raw, Mapping):
+            raise AgentProfileError(
+                f"backend 需为对象，实际: {type(raw).__name__}"
+            )
+        kind = raw.get("kind", "builtin")
+        if not isinstance(kind, str) or kind not in BACKEND_KINDS:
+            raise AgentProfileError(
+                f"backend.kind 需为 {' / '.join(BACKEND_KINDS)}，实际: {kind!r}"
+            )
+        ref = raw.get("ref", "")
+        if not isinstance(ref, str):
+            raise AgentProfileError("backend.ref 需为字符串")
+        ref = ref.strip()
+        if kind != "builtin":
+            if not _ID_RE.match(ref):
+                raise AgentProfileError(
+                    "backend.ref 非法：只允许字母、数字、下划线、连字符，长度 1–40"
+                )
+        return cls(kind=kind, ref=ref)
 
 
 @dataclass(frozen=True)
@@ -51,6 +95,7 @@ class AgentProfile:
     system_prompt: str = ""
     tools: tuple[str, ...] = ()
     enabled: bool = True
+    backend: AgentBackend | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +105,7 @@ class AgentProfile:
             "systemPrompt": self.system_prompt,
             "tools": list(self.tools),
             "enabled": self.enabled,
+            "backend": (self.backend or AgentBackend()).to_dict(),
         }
 
     @classmethod
@@ -87,6 +133,12 @@ class AgentProfile:
         agent_id = raw.get("id", "")
         if not isinstance(agent_id, str):
             raise AgentProfileError("id 需为字符串")
+        backend_raw = raw.get("backend")
+        backend = (
+            None
+            if backend_raw is None
+            else AgentBackend.from_dict(backend_raw)
+        )
         return cls(
             id=agent_id.strip(),
             name=name.strip(),
@@ -94,6 +146,7 @@ class AgentProfile:
             system_prompt=prompt,
             tools=_dedupe_tools(tools),
             enabled=enabled,
+            backend=backend,
         )
 
 
@@ -158,14 +211,28 @@ def validate_profile(
                 "智能体只能读取工作区，不能写盘或执行命令。"
             )
 
+    if profile.backend is not None:
+        if profile.backend.kind not in BACKEND_KINDS:
+            raise AgentProfileError(
+                f"backend.kind 需为 {' / '.join(BACKEND_KINDS)}"
+            )
+        if profile.backend.kind != "builtin" and not _ID_RE.match(
+            profile.backend.ref
+        ):
+            raise AgentProfileError(
+                "backend.ref 非法：只允许字母、数字、下划线、连字符，长度 1–40"
+            )
+
     for other in existing.values():
         if other.id != profile.id and other.name == name:
             raise AgentProfileError(f"档案名称已存在：{name}")
 
 
 __all__ = [
+    "AgentBackend",
     "AgentProfile",
     "AgentProfileError",
+    "BACKEND_KINDS",
     "MAX_FILE_BYTES",
     "MAX_NAME_CHARS",
     "MAX_PROMPT_BYTES",

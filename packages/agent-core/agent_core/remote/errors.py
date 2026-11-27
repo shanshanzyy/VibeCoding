@@ -35,12 +35,24 @@ REMOTE_KINDS = (
 class RemoteError(AgentError):
     """远程链路通用失败。"""
 
-    def __init__(self, message: str, *, kind: str = "remote", detail: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "remote",
+        detail: str = "",
+        timed_out: bool = False,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
         # 给排查用的补充信息（远端 stderr 摘要、退出码等）。**不进模型上下文**，
         # 只进审计与界面 —— 远端 stderr 是不可信文本，直接喂模型等于开了注入面。
         self.detail = detail
+        # 是否是「超时」这一类失败。超时与普通链路故障的处置完全不同：
+        # 前者通常意味着任务该拆小，后者要去看网络/凭据。上层（验证、测试闭环、
+        # run_command）要按它给出各自的超时语义，所以单独标出来，而不是让调用方
+        # 去匹配错误文案。
+        self.timed_out = timed_out
 
 
 class RemoteConfigError(RemoteError):

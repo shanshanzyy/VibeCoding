@@ -174,22 +174,29 @@ def _list_dir(ctx: ToolContext, args: dict) -> ToolResult:
 
 
 # --------------------------------------------------------------------------- write
-def _write_file(ctx: ToolContext, args: dict) -> ToolResult:
-    """整文件写入。只在新建文件或用户明确要求整体覆盖时使用。
+def write_text_file(
+    ctx: ToolContext,
+    path_text: str,
+    content: str,
+    *,
+    overwrite: bool = False,
+) -> ToolResult:
+    """整文件写入的唯一实现（``write_file`` 与 ``artifact_write`` 共用）。
 
-    对应 ADR-004：默认编辑路径是 edit_file 的结构化 patch，
-    这里要求 overwrite=true 才能覆盖已有文件，避免模型图省事整文件重写。
+    产物工具复用这里而不是自己写一份落盘逻辑：PathGuard、检查点、diff、
+    审计与 ``write_file`` 必须完全同一条路径，否则「产物」就成了绕过审批的
+    后门。``content`` 由调用方保证是渲染后的文本。
     """
     if not ctx.config.allow_write:
         raise SandboxViolation("当前会话已关闭写权限（allow_write=false）")
 
-    path = ctx.paths.check_write(args["path"])
+    path = ctx.paths.check_write(path_text)
     rel = ctx.paths.relative(path)
     if path.is_dir():
         raise ToolError(f"{rel} 是目录，不能写入")
 
     exists = path.exists()
-    if exists and not args.get("overwrite"):
+    if exists and not overwrite:
         raise ToolError(
             f"{rel} 已存在。修改已有文件请用 edit_file 提交结构化补丁"
             "（只改需要改的部分）；确有整体重写必要时，请显式设置 overwrite=true。"
@@ -197,7 +204,7 @@ def _write_file(ctx: ToolContext, args: dict) -> ToolResult:
 
     # 检查点（B1）：真正落盘前收旧内容（新建文件记 existed=false）
     ctx.snapshot_before(path, rel)
-    plan = plan_overwrite(path, args["content"], rel_path=rel)
+    plan = plan_overwrite(path, content, rel_path=rel)
     commit_plan(plan)
 
     ctx.record_change(
@@ -213,9 +220,9 @@ def _write_file(ctx: ToolContext, args: dict) -> ToolResult:
         mode="overwrite" if exists else "create",
         added=plan.added,
         removed=plan.removed,
-        bytes=len(args["content"].encode("utf-8")),
+        bytes=len(content.encode("utf-8")),
         # 只记录指纹与长度，正文不出本机（ADR-006）
-        content_digest=digest(args["content"]),
+        content_digest=digest(content),
     )
 
     verb = "覆盖" if exists else "新建"
@@ -224,6 +231,20 @@ def _write_file(ctx: ToolContext, args: dict) -> ToolResult:
         content=f"[write_file] {verb} {rel} (+{plan.added} / -{plan.removed})\n{plan.diff}",
         meta={"path": rel, "created": not exists},
         diff=plan.diff,
+    )
+
+
+def _write_file(ctx: ToolContext, args: dict) -> ToolResult:
+    """整文件写入。只在新建文件或用户明确要求整体覆盖时使用。
+
+    对应 ADR-004：默认编辑路径是 edit_file 的结构化 patch，
+    这里要求 overwrite=true 才能覆盖已有文件，避免模型图省事整文件重写。
+    """
+    return write_text_file(
+        ctx,
+        str(args["path"]),
+        str(args["content"]),
+        overwrite=bool(args.get("overwrite")),
     )
 
 
@@ -250,8 +271,14 @@ def _draft_write(ctx: ToolContext, args: dict) -> list[DraftFile]:
     return [DraftFile(path=rel, text=content, created=True)]
 
 
-def _preview_write(ctx: ToolContext, args: dict) -> ToolPreview:
-    """审批预演：展示整文件写入会产生什么。
+def preview_text_write(
+    ctx: ToolContext,
+    path_text: str,
+    content: str,
+    *,
+    overwrite: bool = False,
+) -> ToolPreview:
+    """整文件写入的审批预演（``write_file`` 与 ``artifact_write`` 共用）。
 
     新建文件时给出完整内容；覆盖已有文件时给出 diff —— 覆盖是最危险的一类写操作
     （ADR-004 之所以要求显式 overwrite=true 就是这个原因），
@@ -261,7 +288,7 @@ def _preview_write(ctx: ToolContext, args: dict) -> ToolPreview:
         return ToolPreview(kind="error", error="当前会话已关闭写权限", blocking=True)
 
     try:
-        path = ctx.paths.check_write(args.get("path") or "")
+        path = ctx.paths.check_write(path_text)
     except SandboxViolation as exc:
         return ToolPreview(kind="error", error=str(exc), blocking=True)
 
@@ -269,7 +296,6 @@ def _preview_write(ctx: ToolContext, args: dict) -> ToolPreview:
     if path.is_dir():
         return ToolPreview(kind="error", error=f"{rel} 是目录，不能写入", blocking=True)
 
-    content = args.get("content") or ""
     exists = path.is_file()
     plan = plan_overwrite(path, content, rel_path=rel)
 
@@ -279,7 +305,7 @@ def _preview_write(ctx: ToolContext, args: dict) -> ToolPreview:
             body=content,
             summary=f"新建 {rel}（{len(content.splitlines())} 行）",
         )
-    if not args.get("overwrite"):
+    if not overwrite:
         return ToolPreview(
             kind="error",
             error=(
@@ -289,6 +315,16 @@ def _preview_write(ctx: ToolContext, args: dict) -> ToolPreview:
             blocking=True,
         )
     return ToolPreview(kind="diff", body=plan.diff, summary=f"覆盖 {rel} (+{plan.added} / -{plan.removed})")
+
+
+def _preview_write(ctx: ToolContext, args: dict) -> ToolPreview:
+    """审批预演：展示整文件写入会产生什么。"""
+    return preview_text_write(
+        ctx,
+        str(args.get("path") or ""),
+        str(args.get("content") or ""),
+        overwrite=bool(args.get("overwrite")),
+    )
 
 
 # --------------------------------------------------------------------------- spec

@@ -1,0 +1,28 @@
+# 只收窄「入站」：8787 仅允许 Ingress 控制器与监控抓取访问，其余 Pod 一律拒绝。
+# 出站保持默认放行 —— 共享 PG、上游模型、SearXNG 的地址随部署而变，
+# 在这里写死 CIDR 只会让清单换个环境就不可用；如集群统一管控出站，按实际
+# PG / 上游地址补 egress 段即可。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vibe-governance-ingress
+  namespace: vibe-governance
+  labels:
+    app.kubernetes.io/name: vibe-governance
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vibe-governance
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8787

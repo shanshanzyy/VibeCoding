@@ -61,14 +61,23 @@ _COMPLETION_INSTRUCTIONS = (
 )
 
 
-def build_completion_prompt(prefix: str, suffix: str) -> str:
+def build_completion_prompt(prefix: str, suffix: str, block_lines: int = 0) -> str:
     """构造回退 chat 补全的提示。FIM 形态不可用时用它兜底。
 
     把光标前后的代码都给出（而不是只给 prefix），是因为补全经常需要「向后看」
     才能决定该写什么（比如闭合括号、补全参数列表）。
+
+    ``block_lines > 0`` 时进入**块补全**模式（M35-E1）：要求模型最多续写这么多
+    行；为 0 时输出与改造前逐字节一致。
     """
+    extra = ""
+    if block_lines > 0:
+        extra = (
+            f"\n4. 必要时可续写多行，但最多 {block_lines} 行；"
+            "续写必须是完整的语句/表达式，不要只写半句。"
+        )
     return (
-        f"{_COMPLETION_INSTRUCTIONS}\n\n"
+        f"{_COMPLETION_INSTRUCTIONS}{extra}\n\n"
         "<PREFIX>\n" + prefix + "\n</PREFIX>\n"
         "<CURSOR></CURSOR>\n"
         "<SUFFIX>\n" + suffix + "\n</SUFFIX>"

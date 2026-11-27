@@ -126,6 +126,27 @@ def governance_result(
     if not isinstance(body, Mapping):
         return SourceResult(source=GOVERNANCE, note="治理面响应不是 JSON 对象")
     if body.get("update") is False:
+        # 治理面说「不更新」时若仍带 release，说明这是**针对本机的判定**
+        # （典型是灰度未命中：eligible=False）。此时必须把候选带出去让 verify
+        # 与 eligible 分支收口 —— 直接返回空候选会让 collect 继续读本地镜像，
+        # 等于用镜像绕过发布者的灰度/撤销决定。
+        release = body.get("release")
+        if isinstance(release, Mapping) and release:
+            try:
+                blocked = Manifest.from_document(release)
+            except UpdateError as exc:
+                return SourceResult(
+                    source=GOVERNANCE,
+                    reason=str(body.get("reason") or "治理面判定无需更新"),
+                    note=f"治理面清单格式非法：{exc}",
+                )
+            return SourceResult(
+                source=GOVERNANCE,
+                manifest=blocked,
+                eligible=False,
+                reason=str(body.get("reason") or "治理面判定无需更新"),
+                url=str(release.get("url") or ""),
+            )
         return SourceResult(
             source=GOVERNANCE, reason=str(body.get("reason") or "治理面判定无需更新")
         )

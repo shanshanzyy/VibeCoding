@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import unittest
 
@@ -159,13 +160,9 @@ class VocabularyContractTests(unittest.TestCase):
         这条防的是另一种漂移：服务端加了一类事件、客户端却永远不产生它，
         于是那类审计在真机上永远是空的，而没人知道是「没配」还是「没实现」。
         """
-        # 这些是服务端自己产生的（网关调用、策略下发），不指望客户端上报
-        server_side = {
-            "gateway.request", "gateway.response", "gateway.denied",
-            "policy.fetch", "policy.rejected",
-            "web.search_relay",   # 搜索中转（M7）：服务端自己产生，无客户端调用点
-            "release.publish", "release.revoke",   # 客户端发布（M9）：控制台/CLI 自产
-        }
+        # 这些是服务端自己产生的（网关调用、策略下发），不指望客户端上报；
+        # 清单只有一份，放在 redaction.SERVER_EMITTED_EVENTS（M35-H5）。
+        server_side = redaction.SERVER_EMITTED_EVENTS
         # 目前没有「客户端已实现但尚未接线」的事件，故集合留空；
         # 若将来有，在此登记，避免上面那条反向检查把未接线误报为漂移。
         not_yet_wired: set[str] = set()
@@ -695,7 +692,6 @@ def _recorded_event_names() -> set[str]:
     而一个会误报的检查最终会被加豁免，然后彻底失去作用。
     只认字符串字面量，变量调用一律不认（那种情况下人也读不出事件名）。
     """
-    import ast
     from pathlib import Path
 
     package_root = Path(client_audit.__file__).resolve().parent
@@ -709,13 +705,28 @@ def _recorded_event_names() -> set[str]:
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
-            name = getattr(func, "attr", "") or getattr(func, "id", "")
-            if name != "record" or not node.args:
+            if not isinstance(func, ast.Attribute) or func.attr != "record":
+                continue
+            if not _is_audit_receiver(func.value) or not node.args:
                 continue
             first = node.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 found.add(first.value)
     return found
+
+
+def _is_audit_receiver(node: ast.expr) -> bool:
+    """只看 `xxx.audit.record(...)` / `audit.record(...)` 这类调用。
+
+    M20 起 `TIMING.record("http")` 这类**非审计**的计数接口也会出现在源码里，
+    光看方法名 `record` 会把它们误判成未分类事件（`http` / `tool`）。
+    接收者必须以 `audit` 结尾，才能代表审计链的写入点。
+    """
+    if isinstance(node, ast.Name):
+        return node.id == "audit" or node.id.endswith("_audit")
+    if isinstance(node, ast.Attribute):
+        return node.attr == "audit" or node.attr.endswith("_audit")
+    return False
 
 
 def _sample_locals() -> dict[str, dict]:
@@ -853,6 +864,22 @@ def _sample_locals() -> dict[str, dict]:
             "paths_digest": "c3d4e5f607182930",
             "checkpoint_id": "cp-20261013-abcdef",
         },
+        "git.conflict.resolve": {
+            "event": "git.conflict.resolve",
+            "path_digest": "d4e5f60718293041",
+            "blocks": 2,
+            "ours": 1,
+            "theirs": 1,
+            "both": 0,
+            "checkpoint_id": "cp-20261116-abcdef",
+            "ok": True,
+        },
+        "git.conflict.stage": {
+            "event": "git.conflict.stage",
+            "path_digest": "e5f6071829304152",
+            "markers": 0,
+            "ok": True,
+        },
         "rollback.truncate": {
             "event": "rollback.truncate",
             "count": 17,
@@ -932,6 +959,21 @@ def _sample_locals() -> dict[str, dict]:
             "chars": 42,
             "backend": "fim",
         },
+        "edit.completion.preview": {
+            "event": "edit.completion.preview",
+            "path": "src/main.py",
+            "line": 12,
+            "char": 8,
+            "edits": 2,
+            "files": 1,
+        },
+        "edit.completion.apply": {
+            "event": "edit.completion.apply",
+            "files": 1,
+            "added": 3,
+            "removed": 0,
+            "ok": True,
+        },
         "edit.rewrite.preview": {
             "event": "edit.rewrite.preview",
             "path": "src/main.py",
@@ -958,14 +1000,35 @@ def _sample_locals() -> dict[str, dict]:
             "removed": 2,
             "chars": 1200,
         },
+        "fs.create": {"event": "fs.create", "path": "src/new_mod.py", "kind": "file"},
+        "fs.delete": {
+            "event": "fs.delete",
+            "path": "src/old_dir",
+            "kind": "dir",
+            "recursive": True,
+        },
+        # 按分支合并的形状：成功分支带 executable/risk/exit_code/字节数，
+        # 超时分支带 status/timeout（`tools/shell.py` 两个 record 调用点）。
+        # 样本不追求「一次运行同时出现全部字段」，只钉住字段名与取值类型。
         "tool.run_command": {
             "event": "tool.run_command",
             "command": "pytest -q tests/",
             "executable": "pytest",
             "risk": "low",
+            "status": "ok",
+            "timeout": 120,
             "exit_code": 0,
             "stdout_bytes": 900,
             "stderr_bytes": 0,
+        },
+        # 远端执行（M35-A5）：命令原文与输出正文都不上传，只留指纹与计数。
+        "remote.exec": {
+            "event": "remote.exec",
+            "command": "pytest -q tests/",
+            "executable": "pytest",
+            "exit_code": 0,
+            "elapsed_ms": 812,
+            "output_chars": 900,
         },
         # 语言服务器（E）：形状与 host/session.py、tools/diagnostics.py 的调用点一致
         "tool.lsp_diagnostics": {
@@ -994,6 +1057,50 @@ def _sample_locals() -> dict[str, dict]:
             "added": 3,
             "removed": 3,
             "strategy": "lsp-rename",
+        },
+        # 代码操作（M19）：形状与 host/session.py 的 lsp_action_* 调用点一致。
+        # 操作标题只留 digest 与长度，编辑正文不上传。
+        "lsp.action.preview": {
+            "event": "lsp.action.preview",
+            "path": "src/main.py",
+            "line": 12,
+            "char": 8,
+            "files": 1,
+            "edits": 2,
+            "action_digest": "a" * 16,
+            "action_chars": 18,
+        },
+        "lsp.action.apply": {
+            "event": "lsp.action.apply",
+            "path": "src/main.py",
+            "edits": 2,
+            "added": 2,
+            "removed": 1,
+            "strategy": "lsp-code-action",
+        },
+        # 诊断与自愈（M20）：形状与 host/session.py 的 diagnostics_* 调用点一致。
+        # 只含计数与耗时；诊断包正文、检查详情、修复详情不上传。
+        "diagnostics.export": {
+            "event": "diagnostics.export",
+            "sections": 7,
+            "chars": 41234,
+            "audit_entries": 200,
+            "log_lines": 120,
+        },
+        "diagnostics.selfcheck": {
+            "event": "diagnostics.selfcheck",
+            "checks": 8,
+            "passed": 6,
+            "warned": 1,
+            "failed": 1,
+            "ms": 123,
+        },
+        "diagnostics.repair": {
+            "event": "diagnostics.repair",
+            "actions": 5,
+            "ok": 4,
+            "failed": 1,
+            "ms": 40,
         },
         # MCP 客户端（L/P1-6）：形状与 mcp/manager.py、mcp/registry.py 的调用点一致。
         # 参数正文（args_text）只留本机，上传的是它的 digest。
@@ -1102,6 +1209,14 @@ def _sample_locals() -> dict[str, dict]:
             "ext": ".png",
             "digest": "d" * 16,
         },
+        # 普通附件上传：形状与 host/session.py 的 upload_file 调用点一致。
+        # 附件正文只落本机，**上传的只有元数据**。
+        "file.upload": {
+            "event": "file.upload",
+            "bytes": 4096,
+            "ext": ".md",
+            "digest": "e" * 16,
+        },
         # 网页自检（O/P1-11）：形状与 host/session.py 的 visual_check 调用点一致。
         # URL 在本地算成 url_digest，差异只上传千分比整数；**截图内容不上传**。
         "visual.check": {
@@ -1137,15 +1252,15 @@ def _sample_locals() -> dict[str, dict]:
             "tool": "run_command",
             "reason": "策略禁止访问生产环境",
         },
-        "approval.no_ui": {
-            "event": "approval.no_ui",
-            "tool": "write_file",
-            "decision": "deny",
-        },
         "approval.timeout": {
             "event": "approval.timeout",
             "tool": "write_file",
             "timeout_s": 120,
+        },
+        "approval.interrupted": {
+            "event": "approval.interrupted",
+            "tool": "write_file",
+            "decision": "deny",
         },
         "preview.draft": {
             "event": "preview.draft",
@@ -1205,12 +1320,18 @@ def _sample_locals() -> dict[str, dict]:
             "iterations": 4,
             "duration_ms": 121_000,
         },
+        # 同样按分支合并：成功分支有 executable/exit_code/output_chars，
+        # skipped / timeout 分支有 status/timeout/reason（`loop/agent.py` 三个
+        # record 调用点）。reason 只上传指纹与长度，正文不出机。
         "verify.run": {
             "event": "verify.run",
             "command": "pytest -q tests/",
             "executable": "pytest",
+            "status": "passed",
+            "timeout": 120,
             "exit_code": 0,
             "output_chars": 812,
+            "reason": "",
         },
         "test_loop.run": {
             "event": "test_loop.run",
@@ -1269,11 +1390,43 @@ def _sample_locals() -> dict[str, dict]:
             "discussion_id": "d1c2b3a4f5e6",
             "rounds": 1,
         },
+        "multiagent.backend.save": {
+            "event": "multiagent.backend.save",
+            "connections": ["codex"],
+            "count": 1,
+        },
+        "collaboration.apply": {
+            "event": "collaboration.apply",
+            "project_id": "1a2b3c4d5e6f",
+            "record_id": "0aa6e0fc15b2-1794974150-d924b7",
+            "strategy": "fail",
+            "status": "applied",
+            "applied": 2,
+            "skipped": 0,
+            "verify_status": "passed",
+            "verify_exit": 0,
+            "target": "out",
+            "reason": "不应上传的路径 /tmp/workspace/out",
+        },
+        "collaboration.rollback": {
+            "event": "collaboration.rollback",
+            "project_id": "1a2b3c4d5e6f",
+            "record_id": "0aa6e0fc15b2-1794974150-d924b7",
+            "status": "rolled-back",
+            "files": 2,
+        },
         "collaboration.state": {
             "event": "collaboration.state",
             "project_id": "1a2b3c4d5e6f",
             "task_id": "6f5e4d3c2b1a",
             "state": "running",
+        },
+        "collaboration.cleanup": {
+            "event": "collaboration.cleanup",
+            "records": 3,
+            "skipped": 1,
+            "retention_days": 30,
+            "path": "不应上传的路径 /tmp/workspace/.vibe/collaborations/applied",
         },
         "remote.connection": {
             "event": "remote.connection",
@@ -1331,6 +1484,48 @@ def _sample_locals() -> dict[str, dict]:
             "scope": "agent",
             "chars": 96,
             "digest": "b" * 16,
+        },
+        "memory.update": {
+            "event": "memory.update",
+            "id": 7,
+            "scope": "user",
+            "chars": 64,
+            "digest": "c" * 16,
+        },
+        "memory.delete": {
+            "event": "memory.delete",
+            "id": 7,
+            "removed": True,
+        },
+        "memory.settings": {
+            "event": "memory.settings",
+            "auto_write": True,
+        },
+        "refs.web": {
+            "event": "refs.web",
+            "host": "d" * 16,
+            "bytes": 2048,
+            "ok": True,
+            "reason": "",
+        },
+        "connector.notify": {
+            "event": "connector.notify",
+            "kind": "task.done",
+            "ok": True,
+            "reason": "ok",
+            "chars": 88,
+            "host": "e" * 16,
+        },
+        "approval.mode": {
+            "event": "approval.mode",
+            "auto": True,
+        },
+        "preview.resolve": {
+            "event": "preview.resolve",
+            "path": "src/main.py",
+            "method": "id-match",
+            "ok": True,
+            "line": 42,
         },
         "memory.inject": {
             "event": "memory.inject",
@@ -1416,6 +1611,69 @@ def _sample_locals() -> dict[str, dict]:
         "update.apply_rejected": {
             "event": "update.apply_rejected",
             "reason": "staging 路径不在 updates 目录内",
+        },
+        # 调试器（M17 / ADR-044）：形状与 host/session.py 的 audit.record 调用点一致。
+        # 只记会话归属、适配器名、动作/原因枚举与耗时；变量值与调试输出正文
+        # 一个字符都不出机（ADR-006）。
+        "debug.session": {
+            "event": "debug.session",
+            "session_id": "db12cd34ef56",
+            "adapter": "debugpy",
+            "action": "launch",
+            "reason": "user",
+            "ms": 420,
+        },
+        # 扩展目录（M17 / ADR-045）：形状与 host/session.py 的 audit.record 调用点一致。
+        # 本机字段叫 source，上传前被词汇表改名 origin（`source` 在 DENIED_KEYS 里）；
+        # 命令与参数只落本机 mcp.json（ADR-006）。
+        "extension.change": {
+            "event": "extension.change",
+            "id": "sqlite-explorer",
+            "action": "install",
+            "source": "catalog",
+            "fingerprint": "a1b2c3d4e5f60718",
+            "enabled": True,
+        },
+        # 本地分发（M35-C）：形状与 distribution/service.py 的 audit 调用点一致。
+        # 只记元数据；包内文件名、本地路径与包正文不出机（ADR-006）。
+        "distribution.export": {
+            "event": "distribution.export",
+            "kind": "agents",
+            "count": 2,
+            "fingerprint": "f0e1d2c3b4a59687",
+            "signed": True,
+            "ok": True,
+            "origin": "file",
+        },
+        "distribution.import": {
+            "event": "distribution.import",
+            "kind": "skills",
+            "count": 1,
+            "fingerprint": "0a1b2c3d4e5f6071",
+            "signed": False,
+            "ok": False,
+            "origin": "http",
+            "reason": "signature",
+        },
+        # Spec 驱动开发（M35-D）：形状与 spec/service.py 的 audit 调用点一致。
+        # 只记元数据；规格正文、验收文案、文件路径与命令原文不出机（ADR-006）。
+        "spec.write": {
+            "event": "spec.write",
+            "slug": "login-error-copy",
+            "digest": "b1c2d3e4f5a60718",
+            "items": 3,
+            "overwrite": False,
+            "ok": True,
+        },
+        "spec.verify": {
+            "event": "spec.verify",
+            "slug": "login-error-copy",
+            "digest": "b1c2d3e4f5a60718",
+            "status": "passed",
+            "passed": 2,
+            "failed": 0,
+            "skipped": 1,
+            "evidence_count": 2,
         },
     }
 

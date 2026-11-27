@@ -109,7 +109,7 @@ python -m agent_core -w /path/to/repo --check
 三条边界：`rewrite/apply` 与 `edit/save` **运行中 409**；`edit/save` 带 `expectedDigest`
 乐观锁（磁盘已被改则 409）；`complete` **不设 409**（只产文本、不写盘）。
 
-### 语言服务器（E）的五个 HTTP 端点
+### 语言服务器（E）与代码导航的十一个 HTTP 端点
 
 契约同样以 [`agent_core/host/protocol.py`](agent_core/host/protocol.py) 的「命令」表为准：
 
@@ -118,14 +118,78 @@ python -m agent_core -w /path/to/repo --check
 | `GET /api/lsp/status` | —— | `{available, mode, reason, servers[], running[]}` |
 | `GET /api/lsp/diagnostics?path=` | 查询参数 | `{available, path, counts{}, diagnostics[]}` |
 | `GET /api/lsp/definition?path=&line=&char=` | 查询参数 | `{available, locations[]}` |
+| `GET /api/lsp/implementation?path=&line=&char=` | 查询参数 | `{available, locations[], total, truncated}` |
+| `GET /api/lsp/type-definition?path=&line=&char=` | 查询参数 | `{available, locations[], total, truncated}` |
+| `GET /api/lsp/workspace-symbols?path=&query=` | 查询参数 | `{available, symbols[]{name, kind, kindLabel, container, path, line, char}, total, truncated, degraded}` |
+| `GET /api/lsp/hover?path=&line=&char=` | 查询参数 | `{available, path, language, server, contents[]{kind, text}, total, truncated}` |
+| `GET /api/lsp/signature?path=&line=&char=` | 查询参数 | `{available, path, language, server, signatures[]{label, documentation, parameters[]{label, documentation}}, activeSignature, activeParameter, total, truncated}` |
+| `GET /api/lsp/highlight?path=&line=&char=` | 查询参数 | `{available, path, language, server, ranges[]{line, char, endLine, endChar, kind}, total, truncated}`（`kind` ∈ `read`/`write`/`text`） |
+| `GET /api/lsp/completion?path=&line=&char=&trigger=` | 查询参数 | `{available, path, language, server, isIncomplete, total, truncated, items[]{label, kind, detail, documentation, insertText, sortText, filterText, deprecated, snippet, range?}}`；最多 200 条，snippet 已摘要化为纯文本，`additionalTextEdits` 不执行 |
 | `POST /api/lsp/rename/preview` | `{path, line, char, newName}` | `{token, files[]{path, diff, added, removed, edits}}`，**不落盘** |
 | `POST /api/lsp/rename/apply` | `{token}` | `{ok, changed, files, paths[], added, removed}` |
 
-三条口径：位置是 `line` **1 基** + `char` **0 基 UTF-16 列**（内部转 LSP 时 `line-1`）；
-`lsp_mode=off`、未安装、或已标记不可用时，前三条**只读端点一律返回
+另有一条不依赖语言服务器、也不依赖 LSP 状态的端点：
+
+| 端点 | 请求 | 返回 |
+|---|---|---|
+| `GET /api/quick-open?query=` | 查询参数 | `{available, files[]{path, score}, scanned, truncated}` |
+
+四条口径：位置是 `line` **1 基** + `char` **0 基 UTF-16 列**（内部转 LSP 时 `line-1`）；
+`lsp_mode=off`、未安装、或已标记不可用时，**只读端点一律返回
 `{available:false, reason}` 而不是报错**（界面把 gutter 留空并给一行说明）；
 `rename/apply` **运行中 409**，且**先整批校验再落盘** —— 任一文件过期（磁盘已被改）
 就整批不动，绝不改一半。
+
+导航补充：跳实现 / 跳类型 / 全仓符号**先看服务器 `initialize` 声明的能力**
+（`implementationProvider` / `typeDefinitionProvider` / `workspaceSymbolProvider`），
+未声明时**不发请求** —— 跳转如实 `{available:false, reason}`，全仓符号降级为
+`agent_core/navigation.py` 的本地有界扫描（`degraded:"local-scan"`，上限 2000 文件 /
+单文件 2 MiB / 结果封顶 `lsp_symbols_max`）；远端工作区不可本地扫描，如实不可用。
+`/api/quick-open` 只做路径模糊匹配（子序列 + 评分），上限 `search_max_results`，
+远端工作区同样如实返回不可用（路径不在本机）。
+
+阅读辅助补充（M26 / ADR-055）：悬停 / 参数提示 / 同名标记同样**先看能力**
+（`hoverProvider` / `signatureHelpProvider` / `documentHighlightProvider`），
+未声明时**不发请求**并返回 `{available:false, reason}`。正文与条数有界 ——
+悬停单段 4000 字符、合计 8000 字符、最多 16 段；签名最多 5 条、每条 32 个参数
+（`label` 字符串 500 字符、文档 2000 字符）；同名标记复用 `lsp_references_max`
+（默认 500，夹紧 1..5000），文件超过 20 万字符不标记。`ranges` 的 `line` /
+`endLine` 对外是 **1 基**，`char` / `endChar` 是 0 基，`kind` 归一为
+`read` / `write` / `text`。界面只在只读视图叠标记（编辑模式的 `textarea` 无装饰层，
+如实不支持），浮层与标记都不写盘、不落审计。
+
+编辑器快捷键补充（M27 / ADR-056）：行注释 `Ctrl+/`、上下移行 `Alt+↑` / `Alt+↓`、
+向下复制行 `Shift+Alt+↓`、删行 `Ctrl+Shift+D`；有选区时 `Tab` / `Shift+Tab` 做块缩进与
+反缩进（无选区 `Tab` 仍归 FIM 补全），`Enter` 继承当前行缩进。全部是**纯前端文本变换**：
+不发请求、不改 `Config`、不写审计，**上表端点数量与形状都不变**。所有改动走统一入口
+`applyEdit`，优先 `document.execCommand('insertText')` 以保留原生撤销栈，命令不可用时
+退回文本拼接并手动派发 `input`（此时撤销不承诺）。注释符按扩展名表选择，表外类型不改文本。
+
+符号补全（M28 / ADR-057）：编辑面输入标识符或 `.` `:` `>` 时按 180ms 防抖请求语言服务器，
+候选弹层用 `↑` / `↓` 移动、`Enter` / `Tab` 接受、`Esc` 只收弹层，`Ctrl+Space` 手动触发。
+**弹层不可见时全部键位保持原语义**（`Tab` 无选区仍归 FIM，`Enter` 仍自动缩进）。补全是
+只读查询：不声明 `completionProvider` 时不发请求、不弹空壳；接受候选只改 `textarea` 文本，
+不下发 `additionalTextEdits`、不落盘、不写审计；snippet 摘要化为纯文本插入。上表只新增
+`/api/lsp/completion` 一条，其余端点数量与形状不变；唯一的写盘动作仍是用户 `Ctrl+S`。
+本轮同时修正 `openFile` 未把相对路径传给编辑器条目的缺陷：此前 `entry.path` 带 `file:`
+前缀，会让编辑面的诊断 / 悬停 / 签名 / 定义 / 补全请求全部被宿主路径校验拒绝。
+
+查找替换（M29 / ADR-058）：编辑模式 `Ctrl+F` 打开查找栏、`Ctrl+H` 展开替换行，
+`F3` / `Shift+F3` 逐项跳转，`Esc` 关闭并回焦正文。匹配默认字面量、大小写不敏感，
+`Aa` / `.*` / `ab` 切换大小写 / 正则 / 全词；非法正则只在栏内红边与 `0/0`，单次最多
+2000 处（`truncated` 如实标注）。替换词按字面量写入，「替换」覆盖当前匹配，
+「全部替换」拼一次 `applyEdit` 保证**一步撤销**（最多 5000 处）。全部是**纯前端文本
+变换**：不发请求、不改 `Config`、不写审计，**上表端点数量与形状不变**；保存仍由用户
+`Ctrl+S` 显式触发。只读视图 / diff / 预览标签不接管 `Ctrl+F`，仍回落到浏览器默认；
+不做全文高亮、跨文件、查询历史与多光标。
+
+多智能体开关（M30 / ADR-059）：`VIBE_MULTI_AGENT` / `VIBE_COLLABORATION` 不再只能靠环境变量。
+设置面板新增「多智能体」段，两项布尔写入 `~/.vibe/settings.json`（`False` 也落盘），保存后经
+`/api/settings` 热替换 `Config`，立即显示 / 隐藏左侧「智能体 / 讨论」、输入框上方「单/多智能体」
+切换与「协作」页签。优先级仍是环境变量最高（已设时复选框置灰）；治理面接管本机配置时与模型
+字段一并置灰。讨论进行中拒绝关闭多智能体，协作执行中拒绝关闭协作（409）；空闲关闭协作会
+`close()` 并释放 `CollaborationService`，下次开启按需重建。两项默认仍为关闭，零新增端点 /
+依赖 / 审计事件。
 
 ### 计划视图（P2-12）的 HTTP 端点
 
@@ -147,11 +211,14 @@ python -m agent_core -w /path/to/repo --check
 | 环境变量 | `Config` 字段 | 默认 | 作用 | 缺失 / 关闭时的行为 |
 |---|---|---|---|---|
 | `VIBE_CONTEXT_BUDGET_TOKENS`（H2） | `context_budget_tokens` | `0` | 上下文裁剪的 **token** 预算（>0 启用 token 口径） | `0` = **未启用**，沿用 `VIBE_MAX_CONTEXT_CHARS` 的**字符**口径，行为与改造前逐字节一致（ADR-020） |
+| `VIBE_CONTEXT_WINDOW_TOKENS`（B1） | `context_window_tokens` | `0` | 模型上下文窗口；预算为 0 时按「窗口 × 比例」推导 token 预算 | `0` = 未知，仍走字符口径 |
+| `VIBE_CONTEXT_BUDGET_RATIO`（B1） | `context_budget_ratio` | `0.55` | 窗口预算占比（夹紧到 `0.1–0.95`） | 越界值被夹紧，不报错 |
+| `VIBE_COMPACT_ON_TRIM`（B2） | `compact_on_trim` | `auto` | 裁剪前摘要：`off` / `auto` / `always` | 旧布尔仍兼容（`0→off`、`1→auto`）；非法值**启动前报错**；`always` 摘要失败则不裁剪并提示 |
 | `VIBE_PROMPT_CACHE`（H2） | `prompt_cache` | `auto` | prompt caching 开关：`auto` / `on` / `off` | 非法值**启动前报错**；`off` = 不注入，请求体不变；`auto` = inline 被动探测，上游拒收则自动回退为 `unsupported` |
 
 | 端点 | 请求 | 返回 |
 |---|---|---|
-| `GET /api/context/stats` | —— | `{budgetTokens, usedTokens, segments{system,rules,history,toolOutputs}, estimator, trimmedLastRun, cache}` |
+| `GET /api/context/stats` | —— | `{budgetTokens, windowTokens, budgetRatio, budgetSource, usedTokens, segments{system,rules,history,toolOutputs}, estimator, trimmedLastRun, cache}` |
 
 四条口径：**只读、无副作用**（界面预算条与刷新快照共用同一份数据）；`estimator` ∈
 `tiktoken`/`heuristic`（tiktoken **只探测不打包**，缺则回退启发式，见 ADR-020）；
@@ -373,22 +440,38 @@ CSP 放行的集合」。**host 不起进程、不转发字节** —— dev serv
 | `VIBE_MEMORY`（P7） | `memory_enabled` | `true` | 跨会话记忆开关 | `0` = **关闭**：不建库、不注入、不注册 `remember`，行为逐字节一致 |
 | `VIBE_MEMORY_MAX`（P7） | `memory_max_items` | `200` | 记忆库容量上限（条） | 达上限写入明确拒绝（**不静默淘汰**） |
 | `VIBE_MEMORY_INJECT`（P7） | `memory_inject_limit` | `5` | 单轮最多注入几条相关记忆（top-N） | `0` = 不注入 |
+| `VIBE_MEMORY_INJECT_TOKENS`（C） | `memory_inject_tokens` | `1200` | 单轮注入记忆的 token 预算（估算口径） | `0` = 只看条数上限；首条即使超预算也保留 |
 | `VIBE_MEMORY_DB`（P7） | `memory_db` | `""` | 记忆库文件路径 | 留空 = `~/.vibe/memories.db`（用户级，跨工作区） |
+| `VIBE_MEMORY_GLOBAL`（M36-B） | `memory_global_enabled` | `true` | 全局记忆开关（Qoder 式面板） | `0` = `user` 记忆不注入 |
+| `VIBE_MEMORY_PROJECT`（M36-B） | `memory_project_enabled` | `true` | 项目记忆开关（Qoder 式面板） | `0` = `project`/`agent` 记忆不注入，且 `remember` 拒绝写入 |
 
 | 端点 | 请求 | 返回 |
 |---|---|---|
-| `GET /api/memories` | —— | `{enabled, memories[]{id, text, tags, scope, createdAt}}` |
-| `POST /api/memories` | `{text, tags?}` | `{ok, memory{id, text, tags, scope, createdAt}}`；空文本 / 超长 / 超上限 → 400 |
+| `GET /api/memories` | `?scope=` | `{enabled, count, scope?, items[]{id, text, tags, scope, project, createdAt, updatedAt, projectName}}`（当前工作区隔离视图） |
+| `POST /api/memories` | `{text, tags?, scope?}` | `{ok, item, count}`；空文本 / 超长 / 超上限 / 非法 scope → 400 |
+| `POST /api/memories/update` | `{id, text?, tags?, scope?}` | `{ok, item}`；非法 scope → 400 |
 | `POST /api/memories/delete` | `{id}` | `{ok, removed}` |
+| `GET /api/memories/settings` | —— | `{enabled, autoWrite, globalEnabled, projectEnabled, envLocked, globalEnvLocked, projectEnvLocked, scopes[]}` |
+| `POST /api/memories/settings` | `{autoWrite?, globalEnabled?, projectEnabled?}` | `{ok, ...settings}`；只改显式传入项，被环境变量锁定 → 400 |
+| `GET /api/memories/overview`（M36-B） | —— | `{enabled, global{count, updatedAt}, projects[]{key, name, count, updatedAt}}`（跨工作区聚合，只回统计不回正文） |
+| `GET /api/memories/entries`（M36-B） | `?project=<key>`（省略 = 全局） | `{project, items[]}`（管理面展开卡片，不受当前工作区隔离） |
 
 规则**多层合并**（用户级 → 仓库级 → `.vibe/rules/*.md` + 附加目录 → 目录级）：单层**无抬头**
 （逐字节兼容改造前），多层各带一行 `### 规则来源：<source>`；单层 32KB、总量 64KB 上限，
 超限**先丢最泛的层**（目录级优先保留）。审计 `rules.load` 只记 `{layers, chars, truncated_count}`。
 
 记忆是**持久化注入面**：`remember` 工具**恒为 `Risk.REVIEW`**（必须人工审批，ADR-008），
-模型只能**提议**、用户确认后才落库，**禁止静默自动学习**。检索注入按词法相关度取 top-N
-（不引 embedding，零强制依赖），正文一律 `wrap_untrusted` 包裹；审计 `memory.add` 只记
-`{scope, chars, digest}`、`memory.inject` 只记 `{count, chars}` —— 记忆**正文绝不上报**（ADR-006）。
+模型只能**提议**、用户确认后才落库，**禁止静默自动学习**。作用域分 `user`（用户手工维护、
+跨工作区全局）、`agent`（模型经审批提议写入，**绑定当前工作区**）、`project`（按工作区路径
+短哈希隔离，跨仓库不可见）；`project`/`agent` 同属工作区边界，注入与检索一律按
+`scope='user' OR (scope IN ('project','agent') AND project=当前键)` 隔离。
+设置面板为 Qoder 式（M36-B）：行为区「全局记忆 / 项目记忆」两个独立开关，
+全局卡列 `user` 记忆、项目卡按工作区分组（含模型提议，条目带来源标签），
+卡片可展开逐条编辑 / 删除；管理面经 `overview` / `entries` 跨工作区只读聚合，
+注入面仍严格隔离。写入时近似重复（token Jaccard ≥ 0.85）合并而不是新增。检索综合词交集、标签加权、新近度与
+使用频次排序（不引 embedding，零强制依赖），注入再按 token 预算（默认 1200）封顶；
+正文一律 `wrap_untrusted` 包裹；审计 `memory.add` 只记 `{scope, chars, digest}`、
+`memory.inject` 只记 `{count, chars, tokens}` —— 记忆**正文绝不上报**（ADR-006）。
 `VIBE_MEMORY=0` 时不建库、不注入、不注册工具，行为与改造前逐字节一致。
 
 ### 多 Agent 编排（M3，见 ADR-022）
@@ -510,6 +593,34 @@ fail-closed；Skill 正文与规则同源，注入一律 `wrap_untrusted`（ADR-
 （子 Agent 不加载 Skill 工作流，保持只读）。审计 `skill.run` 只记 `{name, chars, source}`
 （**全元数据，不含 Skill 正文**）。CLI `/skills` 列出、`/skill <name>` 展开。
 
+#### 对话固化为 Skill（M36-A）
+
+一段任务对话完成后，用户可在对话上方点「✦ 固化为 Skill」：后端把当前会话整段
+（`agent.messages`）交给模型做一次蒸馏，产出 SKILL.md 草稿（名称 / 描述 / 步骤），
+在预览对话框里可编辑后保存——写入 `<skills_dir>/<slug>/SKILL.md`，**不改 `skills_enabled`**
+（启用与否交给用户在「设置 → Skill 工作流」里开关）。下次同类任务即可 `/` 斜杠调用
+或让模型 `run_skill`。
+
+**纪律**：
+
+- 蒸馏走既有一次性 LLM 调用范式（`session.py:5247`），会话文本截到 `MAX_TRANSCRIPT_CHARS`
+  （24000）；审计 `skill.draft` 只记 `{turns, chars, digest}`，正文不出机（ADR-006）。
+- 保存只写文件：`skill.save` / `skill.delete` 审计也只记元数据，正文不出机。
+- 重名默认拒绝（`ValueError` → 400），显式 `overwrite=true` 才覆盖；slug 保留 Unicode
+  词字符（中文技能名不会被全 ASCII 化塌成同一个 `skill` 目录）。
+- 管理面板（`GET /api/skills`）**独立于启用态**：未启用也能列出 / 删除已固化技能，
+  否则「先固化再启用」会看不到自己的技能。
+- 启用开关切换走 `POST /api/settings {skillsEnabled}`，后端 `apply_settings` 仿 `mcp_changed`
+  分支调用 `session.reload_skills()` 热加载 `agent.skills`，让 `/` 斜杠补全与 `run_skill`
+  立刻反映开 / 关。
+
+| 端点 | 作用 | 失败 |
+|---|---|---|
+| `POST /api/skills/draft` | 蒸馏当前会话 → 草稿 | 空会话 / 无客户端 → 400 |
+| `GET  /api/skills` | 列出技能目录（含未启用态） | — |
+| `POST /api/skills/save` | 写入 SKILL.md（重名默认 400） | 空 name / 空正文 / 重名 → 400 |
+| `POST /api/skills/delete` | 按名删除 | — |
+
 ### 测试驱动的自动修复闭环（M9-C，见 ADR-031）
 
 `test_loop` 工具驱动一个「跑测试 → 失败喂回摘要 → 修复 → 重跑 → 绿」的**目标循环**
@@ -559,6 +670,31 @@ SSE 事件 `task.state`（只回摘要，不回任务正文）。
 「意见」而非「补丁」——**不替代人审**（ADR-008 不变），修复仍走既有 `edit_*` 审批漏斗；
 意见是模型输出，回灌给用户须 `wrap_untrusted`（ADR-021）；审计 `review.run` 只记
 `{files, issues, severity_high, ms}`（只记计数与严重级分布，不含意见正文）。
+
+### 本地代码审查面（默认关闭）
+
+在**界面的改动面板**里对「当前视图的改动」做审查：规则检查（只读、不联网）与模型审查
+（规则 + 一次模型调用）。与上面的 `review_changes` 共用门控（`VIBE_REVIEW`），
+但定位是**人审入口**：结论进界面，仍然**不替代人审**、**不改盘、不生成补丁**。
+
+| 端点 | 请求 | 返回 |
+|---|---|---|
+| `GET /api/review?source=` | 查询参数；`source` ∈ `session`（默认）/ `git` | `{enabled, source, available, reason, diffSha, files, paths[], rules, model}`；**只回缓存，不触发检查** |
+| `POST /api/review/rules` | `{source?, paths?}` | `{source, diffSha, files, paths[], findings[], ms}`（只跑确定性规则） |
+| `POST /api/review/model` | `{source?, paths?}` | `{source, diffSha, rules{…}, model{verdict, confidence, summary, needsHuman, reasons[], counts{}, truncated, findings[], modelError, dropped, reviewedPaths[], ms}}` |
+
+**数据源不新增通道**：`session` 复用本会话改动台账（同 `/api/diffs`），`git` 复用
+`gitinfo.diff`（同 `/api/git/diff`）；`paths` 逐个过 `PathGuard`，越界即 403。
+
+**四条纪律**：
+- **默认关**：`VIBE_REVIEW=0` 时三个端点一律 403，界面整块不渲染；
+- **只读**：不写盘、不执行命令、不给模型工具、不带对话历史，`temperature=0`；
+- **模型不能单独放行**：模型最高只能到 `request_changes`，`block` 只由规则或人产生；
+  规则 `critical` 强制 `block`，截断时禁止 `approve`，低置信度标 `needsHuman`；
+- **缓存按 `diffSha` 失效**：文件一变旧意见立即丢弃，绝不拿旧结论套新改动；
+  意见与代码片段不进审计，沿用 `review.run` 只记 `{files, issues, severity_high, ms}`。
+
+**互斥**：Agent 任务执行中或已有审查在跑时 `409`，不排队。
 
 ### 客户端模型选择器（M9-I，见 ADR-034）
 
@@ -799,12 +935,15 @@ ADR-042 把它们拆开了，因此 30+ 个 `config.workspace / ".vibe"` 注入�
 
 | 环境变量 | `Config` 字段 | 默认 | 说明 |
 |---|---|---|---|
-| `VIBE_MULTI_AGENT` | `multi_agent_enabled` | `0` | 总门控；关着时端点一律 400、无页签 / 事件 / 工具，快照与清单逐字节不变 |
+| `VIBE_MULTI_AGENT` | `multi_agent_enabled` | `0` | 总门控；关着时端点一律 400、无页签 / 事件 / 工具，快照与清单逐字节不变；M30 起也可在设置面板开启并持久化（环境变量优先） |
 | `VIBE_MULTI_AGENT_MONITOR` | `multi_agent_monitor` | `live` | 互监档位：`status` / `live` / `full`；非法值拒绝开场 |
 | `VIBE_MULTI_AGENT_OBSERVE_CHARS` | `multi_agent_observe_chars` | `600` | 观测块上限（上下文未知时用它）；已知窗口时按比例推导并钳制 400–1200 |
 | `VIBE_MULTI_AGENT_OBSERVE_RATIO` | `multi_agent_observe_ratio` | `0.005` | 观测块占上下文窗口的比例 |
 | `VIBE_MULTI_AGENT_INTERJECT_MAX` | `multi_agent_interject_max` | `2` | 每人每场最多受理几次举手（0 = 一律不受理） |
 | `VIBE_MULTI_AGENT_FIRST_ROUND_LIVE` | `multi_agent_first_round_live` | `0` | 第 1 轮是否放开他人正文（默认只给状态，抑制锚定） |
+| `VIBE_MULTI_AGENT_PARALLEL_FIRST_ROUND` | `multi_agent_parallel_first_round` | `1` | M31：≥3 位参与者时首轮并行；关掉即回到串行（2 人讨论始终串行） |
+| `VIBE_MULTI_AGENT_PARALLEL_ROUNDS` | `multi_agent_parallel_rounds` | `1` | M36：第 2 轮起也并行发言；关掉后第 2 轮起逐人串行 |
+| `VIBE_MULTI_AGENT_TURN_ITERATIONS` | `multi_agent_turn_iterations` | `1` | M36：每次发言的模型迭代上限（1–4）。1 = 单次调用、不跑工具循环；调高可让发言者读文件查证 |
 
 **落盘**（均在当前工作区，受 PathGuard 约束）：
 
@@ -827,8 +966,8 @@ ADR-042 把它们拆开了，因此 30+ 个 `config.workspace / ".vibe"` 注入�
 | `POST /api/discussions/{id}/dispatch` | 结论作为任务下发：复用普通 `submit`；在跑 400、正忙 409 |
 
 **事件**：`discussion.started / resumed / round / turn_started / agent_state / observe / delta /
-turn / interjection / message / consensus / finished / failed`（SSE 推送；`GET ...?after=`
-用于刷新续播，不重复已有 Turn）。
+turn / interjection / message / vote / evidence / consensus / finished / failed`（SSE 推送；
+`GET ...?after=` 用于刷新续播，不重复已有 Turn）。
 
 **三条硬边界**（与 M3 同口径）：
 
@@ -848,8 +987,238 @@ turn / interjection / message / consensus / finished / failed`（SSE 推送；`G
 `tests/test_discussion.py`（引擎判定 / 依据核验 / 结论包装）、
 `tests/test_discussion_http.py`（端点、门控、事件、插入 / 下发、忙碌与运行中拒绝）。
 
-**边界**：不做多场并发（其余 409）、不做线程级并行、不做长时后台讨论、不做 Agent 自主招募、
+**边界**：不做多场并发（其余 409）、不做长时后台讨论、不做 Agent 自主招募、
 不做跨设备讨论真机验证（远程只读工具走 M12 / M13 路由属顺带能力）、档案不承载独立模型端点 / 密钥。
+首轮并行有界（≥3 人、最多 4 个线程），2 人讨论保持串行。
+
+### 讨论升级（M31，见 ADR-060）
+
+M14 解决「能讨论」，M31 解决「讨论得有用」。改动集中在讨论链路，协作执行不动：
+
+- **角色来源（M35-A）**：不再播种内置三角色；讨论默认按议题自动识别 2–4 个任务视角，
+  识别结果先预览（可删减 / 改名）再开跑，且**不写入** `agents.json`。手动选人模式保留
+  给已维护档案的用户；已存在的旧档案不删除、不改写；
+- **共同事实包**：`agents/context_pack.py` 在开场一次性收集目录结构、关键词命中、用户附件
+  与 `git diff --stat`，每条可引用内容带 `ev-xxxxxxxx` 稳定 ID；五重上限（条目 / 文件数 /
+  单文件字节 / 扫描总字节 / 提示词字符），只读、不写盘；
+- **结构化发言**：`_JSON_CONTRACT` 新增 `claim / reasoning / evidenceIds / confidence`；
+  `fact` 断言没有核验证据即 `unsupported`；未知 `evidenceId` 只记数量；
+- **首轮并行 + Top-2 质询**：`_run_round_parallel()` 只在 ≥3 人时启用；第 2 轮起
+  `targeted_issues` 只保留两条最关键 open 分歧，逐条点名要求回应；
+- **加权收敛**：`_weighted_vote()` 按 `proposalId` 聚合 `confidence × 证据因子`
+  （judgment 或已核验 = 1.0，无依据 fact = 0.4）；终态新增 `majority`；
+- **结构化结论**：主持人一次调用同时输出正文与 `Decision` JSON；解析失败用
+  `_rule_decision()` 兜底并标 `degraded`。界面结论卡片提供「按此执行」；
+- **@ 插话**：`interject()` 解析 `@名称` / `@id`，只投递给被点名者，未点名者提示词里
+  不出现该插话。
+
+新增测试见 `tests/test_planner.py`、`tests/test_discussion.py` 的 `ContextPackTests` /
+`StructuredTurnTests` / `WeightedVoteTests` / `TargetedIssueTests` /
+`InterjectionTargetTests` / `ParallelFirstRoundTests`。
+
+### 协作升级（M32，见 ADR-061）
+
+M15 解决「能分工执行」，M32 解决「分得好、验得准、失败能自己再来一次」。改动集中在
+`collaboration/` 与草案创建链路，圆桌讨论不动：
+
+- **档案绑定**：`validate_plan()` 新增可选 `profileId`；`AgentRunner` 通过宿主注入的
+  `profiles` 回调读取启用档案（会话侧 `_collaboration_profiles()`，只读、失败回空）。
+  命中时执行者提示 = 档案 `systemPrompt` + 固定执行约束；未命中回退通用提示并记
+  `profileMissing`。档案 `tools` 一律忽略，执行者工具面不扩大；协作不播种默认档案；
+- **共同事实包**：新增 `collaboration_context_pack`（`VIBE_COLLABORATION_CONTEXT`，默认
+  开）。`POST /api/collaborations` 在 `tasks` 缺省时构建一次 `build_context_pack()`，
+  传入 `plan()` 并随项目落库 `contextPack`；执行 / 验收按任务 `evidenceIds` → 关键词 →
+  包内顺序取 ≤12 条 / ≤6000 字。未知 ID 剔除并计 `evidenceMissing`；
+- **结构化验收**：`acceptance` 兼容字符串与 `{text, check}`；`check.type` 仅五种只读
+  核验（`file_exists` / `file_min_bytes` / `file_contains` / `file_not_contains` /
+  `regex`），`check.path` 必须是本任务 `outputs`。新增 `run_local_checks()`：执行者
+  收尾后、验收模型调用前先跑，失败直接 `accepted=false`；`_attempt()` 采纳前再复核。
+  失败条件与结果落任务 `validation`，正文不进事件与审计；
+- **失败回流**：新增 `collaboration_retries`（`VIBE_COLLABORATION_RETRIES`，默认 1，
+  0–3），任务落 `maxAttempts`。仅 `failed` 且未停止时置回 `pending` 并写 `lastFailure`，
+  下一次执行/验收提示可见；`cancelled / blocked / interrupted` 不重试；
+- **计划校验**：跨任务重复 `outputs` 直接拒绝；`dependsOn` 含自身给出明确错误；
+  既有 1–24 任务、ID 唯一、无环、超时 10–600 秒等约束不变；
+- **界面与事件**：计划卡显示绑定档案名、可核验条件数、第 n/最多次尝试与 `lastFailure`；
+  `collaboration.state` 追加 `attempt / profileId / retrying`（纯元数据）。
+
+新增测试见 `tests/test_collaboration.py` 的 `CollaborationUpgradeTests` /
+`AgentRunnerUpgradeTests` 与 `tests/test_collaboration_http.py` 的草案事实包用例。
+
+### 交付落盘（M33-A，见 ADR-062）
+
+M32 让成果「验得准」，M33-A 补上「落到工作区」这一段：此前 `deliver` 只把隔离产物复制到
+另一个目录，看不到冲突、没有审批、写一半失败也无法撤回。新增能力全部在
+`CollaborationService` 与 host 层，执行者工具面不变：
+
+- **预览**：`preview_apply()` 返回 `target / strategy / files / summary / blocked`，逐文件标
+  `new` / `same` / `changed` / `blocked`。目标只能是工作区内相对子目录（空串 / `.` = 根），
+  拒绝绝对路径、盘符、`..` 越界、解析后越界以及 `.vibe` / `.git`；
+- **冲突策略**：`fail`（默认）/ `overwrite` / `skip`；`same` 永不写，`skip` 下 `changed`
+  计入 `skipped`；符号链接与同名目录一律 `blocked`（在 `resolve` 前检查 `is_symlink`）；
+- **应用**：`apply()` 要求项目 `state == succeeded` 且 `requiresRevision` 为假；先对
+  `_will_write()` 的文件逐个 `check_write`，再锁外审批；审批后重算计划，把 `changed`
+  文件备份到 `.vibe/collaborations/applied/<record>/`，逐文件原子写入（本机 `_copy_atomic`，
+  远端同目录临时文件 + `mv`）并校验 sha256；失败按记录倒序 `_restore_record()` 并写 `rolled-back`；
+- **撤回**：`rollback()` 校验记录归属与状态，应用后被改动过的文件（哈希不符）拒绝覆盖；
+  成功后记录与 `project["applied"]` 同步 `rolledBackAt`；
+- **远端工作区**（M35-A4）：`CollaborationService(..., target=...)` 把「交付物落点」抽成
+  `LocalTarget` / `RemoteTarget`（`collaboration/targets.py`）；记录、留底、审计恒在本机
+  `.vibe/collaborations/`，远端只承担文件读写；远端记录路径写成
+  `@remote/<连接>/<相对路径>`，路径逃逸 / 写入 `.vibe` 在目标层拒绝；应用后远端文件被改动
+  则拒绝回滚；协作**执行**仍限本地工作区，远端模式只开放已验收成果的应用 / 回滚；
+- **接口**：`POST /api/collaborations/<id>/apply-preview|apply|rollback`，会话侧
+  `collaboration_preview_apply` / `collaboration_apply` / `collaboration_rollback` 复用既有
+  审批弹窗（`Risk.REVIEW`），`allow_write` 关闭时直接拒绝；
+- **界面**：侧栏协作详情与对话结果卡提供「应用到工作区」（目标目录 + 策略 + 刷新预览 +
+  文件清单 + 确认）和「回滚应用」，应用 / 回滚后刷新详情；应用结果显示验证结论，
+  详情里保留验证命令与失败输出尾部；结果卡在成功后**直接展开文本类产物正文**
+  （Markdown 按对话同一渲染器排版，不显示 `###`、`**` 原始符号；分析 / 文档类任务
+  无需先应用，写盘只是可选动作），无产物的任务完整展示 `summary`；
+- **应用后自动验证（P1）**：宿主注入 `_apply_verify()`，复用 C2 的 `verify_command`
+  与命令白名单（`ensure_allowed` + `shell=False` + `scrub_env` + `command_timeout`）。
+  应用成功后在工作区跑一次，结果 `{status: passed|failed|timeout|skipped, command,
+  exitCode, outputTail≤4000 字, outputChars, durationMs}` 写进交付记录与
+  `project["applied"]["verification"]`；没有实际写入（全部 `same`）时不跑验证；
+  **验证失败不自动回滚**，避免覆盖用户随后的人工修改；
+- **改盘审计（P1）**：`CollaborationService` 接受可选 `audit`，`apply` / `rollback`
+  写 `collaboration.apply` / `collaboration.rollback`，状态含
+  `applied / rejected / conflict / failed / rolled-back / blocked`，并带目标、策略、
+  文件数与 `verify_status` / `verify_exit`；审计失败不影响主流程。
+
+新增测试见 `tests/test_collaboration.py` 的 `CollaborationApplyTests`（预览与回滚还原、
+三种冲突策略与备份、审批拒绝 / 越界 / 应用后修改拒绝回滚、验证结果落记录且失败不回滚、
+无写入不跑验证、apply / rollback 审计事件）与
+`tests/test_collaboration_http.py` 的 `test_apply_to_workspace_and_rollback_over_http`
+（HTTP 应用返回 `verification`，审计文件含两条改盘事件）。
+
+### 外部智能体发言后端（M34-A / M34-B，见 ADR-063）
+
+讨论的「谁来发言」抽成 `TurnRunner` 协议：`BuiltinTurnRunner` 走既有 `Agent` 路径，
+`CliTurnRunner` 起外部进程。派发规则只看档案的 `backend`，讨论编排与结构化契约不变。
+
+配置分两段，档案里**不存命令**：
+
+```json
+// .vibe/agents.json（档案只指向连接 id）
+{"version": 1, "agents": [{
+  "id": "codex", "name": "Codex", "role": "外部审查者",
+  "systemPrompt": "你从实现角度挑问题。",
+  "backend": {"kind": "cli", "ref": "codex"}
+}]}
+
+// .vibe/agent-backends.json（命令由用户本人维护）
+{"version": 1, "backends": [{
+  "id": "codex", "kind": "cli", "command": "codex",
+  "args": ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+  "input": "stdin", "timeout": 180, "maxOutputBytes": 200000
+}]}
+```
+
+- **白名单**：默认只允许 `codex`（basename 比较），可在用户级设置
+  `~/.vibe/settings.json` 的 `agent_cli_allowed`（逗号分隔，环境变量
+  `VIBE_AGENT_CLI_ALLOW` 优先）里扩充；白名单不放工作区，避免仓库自我授权。
+  `shell=False`，argv 直接进 `Popen`，cwd 恒为工作区；
+- **有界**：超时 1–600 秒，超时杀进程；输出默认 200 KB、上限 1 MB，超限判失败；
+- **fail-closed**：连接清单缺失 = 无外部后端；坏 JSON / 非法条目 / `ref` 找不到只让
+  **该条发言**失败（Turn `ok=false` 并带原因），不静默回退 builtin，也不弄挂整场讨论；
+  外部进程每次发言同样计入 `MAX_MODEL_CALLS`；
+- **兼容**：旧档案没有 `backend` 字段 = builtin；`POST /api/agents` 省略 `backend`
+  时保留原值，旧界面不会把外部后端改回内置。
+- **管理入口（M34-B）**：`GET/POST /api/agent-backends` 整份读写连接清单
+  （先全量校验再原子替换），`POST /api/agent-backends/test` 只跑 `--version` /
+  `codex login status` 自检；界面在「智能体」页提供增删改测、白名单编辑，
+  档案表单可直接选择后端。GET 遇到坏 JSON 回 `error` + 空列表（界面可整份重写），
+  运行时仍 fail-closed。
+
+新增测试见 `tests/test_agent_backends.py`（连接校验 / 白名单解析 / 保存原子性 /
+自检 / 连接清单 HTTP 面、stdin 投递、非零退出、超时、输出上限、档案字段兼容、
+CLI 参与者加入讨论与缺连接时的单条失败）。
+
+---
+
+### 调试器（M17–M18，见 ADR-044 / ADR-046 / ADR-047）
+
+自写**零依赖 DAP 客户端**：按 `Content-Length` 字节数分帧（不按行读）、后台读线程配对
+响应与事件、`shell=False` 直连 stdio。适配器是**机器上装的外部程序**（debugpy / lldb-dap /
+dlv），argv 只来自常量表 + `shutil.which`。调试是**用户本人动作**：不进审批漏斗，
+也不向 Agent 注册任何调试工具。
+
+| 环境变量 | `Config` 字段 | 默认 | 说明 |
+|---|---|---|---|
+| `VIBE_DEBUG` | `debug_enabled` | `false` | 总门控；关着时无端点 / 线程 / 子进程 / 页签 / `debug.json`，行为逐字节一致 |
+| `VIBE_DEBUG_ADAPTER` | `debug_adapter` | `""` | 显式适配器命令覆盖（空 = 按被调文件语言探测）；argv 不拼用户输入 |
+| `VIBE_DEBUG_CONFIG` | `debug_config` | `""` | launch 配置路径；空 = `<workspace>/.vibe/debug.json` |
+| `VIBE_DEBUG_TIMEOUT` | `debug_request_timeout` | `20` | 单请求等待上限（秒，下限 1） |
+| `VIBE_DEBUG_MAX_BREAKPOINTS` | `debug_max_breakpoints` | `100` | 断点总数上限 |
+| `VIBE_DEBUG_WATCH_MAX` | `debug_watch_max` | `20` | 监视表达式条数上限（下限 1） |
+| `VIBE_DEBUG_MEMORY_MAX` | `debug_memory_max_bytes` | `4096` | 单次内存读取字节上限（夹在 [16, 65536]） |
+| `VIBE_DEBUG_THREADS_MAX` | `debug_threads_max` | `64` | 线程列表上限（超限截断并标注） |
+| `VIBE_DEBUG_REMOTE` | `debug_remote_enabled` | `false` | 远程 attach 总闸；关着时只有回环地址可附加 |
+| `VIBE_DEBUG_REMOTE_HOSTS` | `debug_remote_hosts` | `""` | 远程 attach 主机 allowlist（逗号分隔）；空 = 只允许回环 |
+
+**端点**（`VIBE_DEBUG` 门控，未启用一律 400；执行中开始调试返回 409）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/debug/state` | 会话状态 / 断点 / watch 表达式 / 线程数 / 远程快照 / 能力快照 |
+| `GET /api/debug/adapters` | 适配器探测结论（没装也如实回原因） |
+| `GET /api/debug/config` / `POST /api/debug/config` | launch 配置、断点与 watch 读写（宿主直写 `debug.json`，env 只落键名） |
+| `POST /api/debug/start` / `POST /api/debug/attach` | launch / attach（单活动会话，第二次拒绝） |
+| `POST /api/debug/stop` | 停会话并回收适配器 + 被调试程序两棵进程树 |
+| `POST /api/debug/breakpoints` | 替换某文件断点集合（可带 `condition` / `hitCondition` / `logMessage`） |
+| `GET /api/debug/threads` / `stack` / `scopes` / `variables` | 线程 / 调用栈 / 作用域 / 按句柄懒取变量（单次上限 200） |
+| `POST /api/debug/action` | `continue` / `next` / `stepIn` / `stepOut` / `pause`（线程可指定） |
+| `POST /api/debug/evaluate` | 调试控制台求值（结果只走端点响应） |
+| `POST /api/debug/watch` / `POST /api/debug/watch/evaluate` | 整份设置 watch / 逐条重算（结果只走端点响应） |
+| `GET /api/debug/memory` | 只读内存 hex（需适配器声明 `supportsReadMemoryRequest`） |
+
+**事件**：`debug.state`（只带状态 / 文件 / 行 / 线程等元数据）、`debug.output`
+（程序输出正文只回本机界面）。watch 结果、内存 hex、寄存器值**不进事件**。
+
+**审计**：`debug.session` 只记 `session_id / adapter / action / reason / ms`；
+变量值、watch 结果、内存 hex、源码正文、调试输出正文**一个字符都不出机**（ADR-006）。
+
+**边界**：不做变量编辑 / 内存写入、反汇编 / 时间旅行、watch 图表 / 内存趋势图、
+多活动会话、会话跨重启持久化、Agent 侧调试工具。远程 attach 默认关且需主机
+allowlist，**不新开监听端口**、不接管 SSH / 凭证（跨网络请自建 SSH 本地转发）。
+
+---
+
+### 插件生态 / 扩展目录（M17，见 ADR-045）
+
+扩展 == **声明式 MCP server 条目**。内置 `extensions/catalog.json` 随包分发（不是可执行
+代码、不联网检索）；安装 / 启停 / 重载**直接复用** `mcp/registry.py` 的原子写与写前校验，
+外部工具仍走 `mcp__<server>__<tool>` + 恒 `Risk.REVIEW`。
+
+| 环境变量 | `Config` 字段 | 默认 | 说明 |
+|---|---|---|---|
+| `VIBE_EXTENSIONS` | `extensions_enabled` | `false` | 总门控；关着时无端点 / 页签 / 台账文件 |
+| `VIBE_EXTENSIONS_CATALOG` | `extensions_catalog` | `""` | 清单路径覆盖；空 = 内置 `catalog.json` |
+| `VIBE_EXTENSIONS_STATE` | `extensions_state` | `""` | 指纹台账落点；空 = `~/.vibe/extensions.json`（家目录不可写回退 `<workspace>/.vibe/`） |
+| `VIBE_EXTENSIONS_MAX` | `extensions_max_entries` | `64` | 清单条目上限 |
+
+**端点**（`VIBE_EXTENSIONS` 门控）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/extensions` | 目录 + 已装 + 指纹 / 是否被换过 / 是否在配置里 |
+| `POST /api/extensions/install` | 安装（同名非扩展 server 拒绝覆盖；MCP 关闭 fail-closed） |
+| `POST /api/extensions/remove` | 移除（清配置 + 清台账） |
+| `POST /api/extensions/toggle` | 停用 = 摘配置但保留指纹；启用 = 按清单写回 |
+
+**写前校验**：读既有 MCP 配置时比对「原始条目数 vs 解析数」，只要有一个不合法条目就
+**整份拒绝写入**，避免静默删除用户手写配置。
+
+**审计**：`extension.change` 只记 `id / action / source / fingerprint / enabled`，
+命令与参数正文不出机（ADR-006）。
+
+**边界**：不做联网扩展市场、插件运行时 / 第三方代码执行、沙箱隔离、版本管理与自动更新。
+
+**测试**：`tests/test_debug_client.py`（分帧 / 配对 / 超时 / 崩溃 / 关闭无残留）、
+`tests/test_debug_manager.py`（探测 / 单会话 / 上限 / 进程树 / 落盘 / 审计）、
+`tests/test_debug_api.py`（门控 / 端点 / 事件 / 审计 / 忙碌拒绝）、
+`tests/test_extensions.py`（目录 / 指纹 / 写前校验 / 启停 / fail-closed）。
 
 ---
 
@@ -922,6 +1291,7 @@ agent_core/
 │
 ├─ skill/               M9-A：可复用工作流（Skill）加载（见 ADR-030）
 │  └─ loader.py         SkillSpec（frozen）+ load_skills（扫描 SKILL.md，坏文件跳过 fail-closed）
+│  └─ capture.py        M36-A：对话固化为 Skill（蒸馏 prompt / 解析 / 落盘 / 列表 / 删除）
 │
 ├─ async_agent/         M9-D：后台/并行 Agent 任务池（见 ADR-032）
 │  └─ pool.py           AgentTaskPool + AgentTask + TaskState（线程池，只读工具面，审计共用）
@@ -1138,6 +1508,10 @@ python -m unittest discover -s tests -t .
 | `test_scheduler_api.py`（M10） | 定时任务宿主接线：`VIBE_SCHEDULER=0` 门面 fail-closed（无调度器 / 无端点 / 无库文件）、打开态 create/list/update/toggle/runNow/delete 全链路、`schedule.state` 事件**不含 prompt**、审计只记元数据、**重启补跑一次** + 关补跑记 `skipped`、只开调度不开后台 → 不起调度器 + notice、protocol 登记事件与端点 |
 | `test_remote_ui.py`（M11） | 远程工作面：`VIBE_REMOTE=0` 门控 fail-closed（端点 400 / 未知路径 404）、连接增改删 / 设默认 / 权限位（**热生效**）/ 测试不改清单 / 坏 spec 不落盘 / 原子写 round-trip 无 `.tmp` 残渣、文件树一层与逃逸 403、只读查看元数据与**逃逸 403**、**二进制 400** 与**超限 400**、**乐观锁 409 且远端未动**、保存留底 + 台账 + diff、同内容不写、新建 `created` 无留底、**留底不可写则中止**、只读连接拒写、`changed=false` 不写回、**审计不含正文** |
 | `test_remote_review.py`（M11） | 远程审查面：改动台账（save / patch / create）、**留底 vs 远端的 unified diff**（修改含 `-`/`+` 行）、**hunks 两块切分**（`oldStart` 1 基口径）、新建按全新增、远端已删 / 无记录 / **属别的连接** 均 `available:false` + `reason`、`remote_review_changes` **恒 SAFE 且不进只读 registry**、工具审计**无正文**（`@@` / `+++` / `---` 与行文本均不得出现） |
+| `test_debug_client.py`（M17） | DAP 客户端：**按 `Content-Length` 字节数分帧**（带缩进 / 换行 / 中文的帧整帧读出，按行读会红）、**事件先于响应不死锁**、超时明确抛错而非空结果、适配器崩溃后快速失败、`close()` 后无残留子进程、事件归一化形状 |
+| `test_debug_manager.py`（M17） | 调试编排：适配器探测**永不抛** + 覆盖优先只记二进制名、**单活动会话**（第二次 start 拒绝）、断点总数 / 调用栈深度 / 变量单次条数上限、**stop 回收适配器 + 被调试进程树**、`debug.json` 往返且 **env 只落键名**、坏配置降级 + notice、审计**不含变量值 / 程序路径 / 调试输出** |
+| `test_debug_api.py`（M17） | 调试 / 扩展宿主门面：默认关门控 fail-closed（无端点 / 无资产）、打开态 start→断点→线程/栈/作用域/变量/求值→stop 全链路、`debug.state` **只带元数据**、`debug.output` 可带正文但不进审计、执行中开始调试 **`BusyError`**、端点与事件在 protocol / server 登记齐全 |
+| `test_extensions.py`（M17） | 扩展目录：坏条目 / 重复 id / 超上限跳过并计数、安装复用 MCP 原子写并触发重载、**同名非扩展 server 拒绝覆盖**、**坏配置整份拒绝写入**、停用摘配置但保留指纹、移除清台账、指纹变化标 `stale`、MCP 关闭 fail-closed、审计不含命令与参数 |
 
 `test_agent_loop.py` 与 `test_host.py` 是价值最高的两组：它们用假模型驱动真实循环，
 不依赖任何模型服务就能验证整条链路，任何一环回归都会立刻暴露。

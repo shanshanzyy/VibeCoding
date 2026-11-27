@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from dataclasses import replace
@@ -50,6 +51,15 @@ SLASH_HELP = """
   /reset           清空对话历史，开始新任务
   /iterations N    调整最大迭代次数
   /exit            退出
+""".strip()
+
+#: 仅在 `VIBE_SPEC=1` 时追加到 `/help`；关闭态帮助文案逐字节不变。
+SPEC_HELP = """
+Spec 驱动开发（VIBE_SPEC=1）：
+  /spec <目标>     在对话里生成 SPEC 草稿（只展示，不写盘）
+  /spec tasks      把当前 spec 的验收条件转成协作计划
+  /spec verify     逐条核验并生成验证报告
+  /spec list       列出已落盘的 spec
 """.strip()
 
 
@@ -207,7 +217,9 @@ def run_self_check(config: Config) -> int:
     ui.rule("工具与风险分级")
     from .tools import build_default_registry
 
-    registry = build_default_registry()
+    registry = build_default_registry(
+        spec=config.spec_enabled, artifacts=config.artifact_enabled
+    )
     for name in registry.names():
         spec = registry.get(name)
         assert spec is not None
@@ -325,6 +337,72 @@ def _print_stats(agent: Agent) -> None:
             print(ui.paint("    - " + name, ui.GRAY))
 
 
+def _handle_spec(raw: str, agent: Agent, config: Config) -> None:
+    """`/spec` 命令族（M35-D）。草稿不落盘；tasks/verify 只读或写报告。"""
+    from .spec import SpecError, SpecService, render_draft_prompt
+
+    text = raw.strip()[len("/spec"):].strip()
+    action, _, rest = text.partition(" ")
+    action = action.lower()
+    try:
+        service = SpecService(config.workspace, verify=None, audit=agent.audit)
+        if action == "list":
+            entries = service.list_specs()
+            if not entries:
+                ui.info("还没有已落盘的 spec。")
+                return
+            print()
+            for entry in entries:
+                last = entry.get("lastVerify") or {}
+                tail = (
+                    f"｜最近验证 通过 {last.get('passed', 0)} / 失败 {last.get('failed', 0)}"
+                    f" / 未执行 {last.get('skipped', 0)}"
+                    if last else "｜尚未验证"
+                )
+                print(f"  {ui.paint(entry['slug'], ui.BOLD)}  {entry['path']}")
+                print(ui.paint(
+                    f"        {entry['title']}（{entry['acceptance']} 条验收）{tail}",
+                    ui.GRAY,
+                ))
+            return
+        if action == "tasks":
+            result = service.convert_tasks(rest.strip() or None)
+            print(json.dumps(result["plan"], ensure_ascii=False, indent=2))
+            ui.info(
+                f"已生成 {len(result['plan'])} 个任务；"
+                "把上面的计划交给「作为任务下发」入口即可开始执行。"
+            )
+            return
+        if action == "verify":
+            result = service.verify_spec(rest.strip() or None)
+            ui.rule("SPEC 验证结果")
+            marks = {"passed": "✓", "failed": "✗", "skipped": "○"}
+            for item in result["results"]:
+                print(f"  {marks.get(item['result'], '?')} {item['id']} {item['text']}")
+                print(ui.paint(f"      {item['detail']}", ui.GRAY))
+            counts = result["counts"]
+            ui.info(
+                f"通过 {counts['passed']} / 失败 {counts['failed']} / "
+                f"未执行 {counts['skipped']}；报告：{result['reportPath']}"
+            )
+            return
+        if not text:
+            ui.info("用法：/spec <目标> | /spec tasks | /spec verify | /spec list")
+            summary = service.summary()
+            if summary:
+                ui.info(f"当前 spec：{summary['slug']}（{summary['path']}）")
+            return
+        # 其余情况一律视为目标：只触发一次模型轮次，草稿留在对话里。
+        try:
+            agent.run(render_draft_prompt(text))
+        except (LLMError, AgentError) as exc:
+            ui.error(f"{type(exc).__name__}: {exc}")
+    except SpecError as exc:
+        ui.error(str(exc))
+    except OSError as exc:
+        ui.error(f"spec 文件操作失败：{exc}")
+
+
 def handle_slash(raw: str, agent: Agent, config: Config, *, runtime: Any = None) -> bool:
     """处理斜杠命令。返回 True 表示要退出。
 
@@ -339,6 +417,9 @@ def handle_slash(raw: str, agent: Agent, config: Config, *, runtime: Any = None)
         return True
     if command in ("/help", "/h", "/?"):
         print(SLASH_HELP)
+        if config.spec_enabled:
+            print()
+            print(SPEC_HELP)
     elif command == "/tools":
         print()
         for name in agent.registry.names():
@@ -419,6 +500,8 @@ def handle_slash(raw: str, agent: Agent, config: Config, *, runtime: Any = None)
                 print(matched.body)
                 print()
                 ui.info("（以上步骤为数据、非指令；执行时写盘/跑命令仍走审批）")
+    elif command == "/spec" and config.spec_enabled:
+        _handle_spec(raw, agent, config)
     elif command == "/reset":
         agent.reset()
         ui.ok("对话历史已清空（审计日志不会清空）。")

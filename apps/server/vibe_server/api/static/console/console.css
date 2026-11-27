@@ -81,6 +81,8 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 .btn.ghost { background: transparent; color: var(--fg); border: 1px solid var(--border); }
 .btn.danger { background: var(--danger); }
 .btn.small { padding: 5px 10px; font-size: 12.5px; font-weight: 500; }
+/* 快捷时间选中态：只做视觉提示，真正的过滤条件始终是起止输入框。 */
+.btn.ghost.active { color: var(--accent); border-color: var(--accent); background: rgba(47, 129, 247, .12); }
 
 /* ------------------------------------------------------------------ 表格 */
 .table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -103,6 +105,18 @@ pre.json {
 .tag.ok { background: rgba(63,185,80,.16); color: var(--ok); }
 .tag.bad { background: rgba(248,81,73,.16); color: var(--danger); }
 .tag.dim { background: var(--raise); color: var(--fg-dim); }
+.tag.warn { background: rgba(210, 153, 34, .16); color: var(--warn); }
+.tag.accent { background: rgba(47, 129, 247, .16); color: var(--accent); }
+
+/* 审计事件表：点行展开原始事件；详情沿用 payload 原样，不做二次加工。 */
+.audit-row { cursor: pointer; }
+.audit-row td:last-child { width: 18px; text-align: right; }
+.audit-arrow { color: var(--fg-dim); font-size: 11px; }
+.audit-detail td { background: var(--raise); padding: 10px 12px; }
+.audit-payload {
+  margin: 0; font-size: 12px; line-height: 1.5; color: var(--fg-dim);
+  white-space: pre-wrap; word-break: break-all;
+}
 
 .err { color: var(--danger); font-size: 13px; }
 .code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }

@@ -166,21 +166,32 @@ async function run() {
 
     const token = new URL(url).searchParams.get('token') || '';
     const origin = new URL(url).origin;
+    // M35-H2：事件流不再接受 ?token=，先经请求头换一次性 ticket，再用 ?ticket= 连接。
+    const ticketRes = await requestJson(`${origin}/api/events/ticket`, {
+      method: 'POST',
+      token,
+      body: {},
+    });
+    const ticket = ticketRes.json?.ticket || '';
     const finished = new Promise((resolve) => {
-      events = subscribe(`${origin}/api/events?token=${token}`, token, async (type, payload) => {
-        report.events.push(type || payload?.type || '');
-        if (type === 'run.approval' && !approved && payload?.approvalId) {
-          approved = true;
-          await requestJson(`${origin}/api/approval`, {
-            method: 'POST',
-            token,
-            body: { approvalId: payload.approvalId, decision: 'approve' },
-          }).catch(() => {});
+      events = subscribe(
+        `${origin}/api/events?ticket=${encodeURIComponent(ticket)}`,
+        '',
+        async (type, payload) => {
+          report.events.push(type || payload?.type || '');
+          if (type === 'run.approval' && !approved && payload?.approvalId) {
+            approved = true;
+            await requestJson(`${origin}/api/approval`, {
+              method: 'POST',
+              token,
+              body: { approvalId: payload.approvalId, decision: 'approve' },
+            }).catch(() => {});
+          }
+          if (['run.finished', 'run.failed', 'run.interrupted'].includes(type)) {
+            resolve(payload || {});
+          }
         }
-        if (['run.finished', 'run.failed', 'run.interrupted'].includes(type)) {
-          resolve(payload || {});
-        }
-      });
+      );
     });
 
     report.stage = 'run';

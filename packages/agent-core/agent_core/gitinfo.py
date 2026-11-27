@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -230,6 +231,368 @@ def unmerged(root: str | Path) -> list[str]:
     return [line for line in out.splitlines() if line.strip()]
 
 
+# --------------------------------------------------------------------------- 冲突（M21）
+_CONFLICT_CHOICES = frozenset({"ours", "theirs", "both"})
+
+
+def _marker_kind(line: str) -> str:
+    """判断一行是不是冲突标记，返回 start/base/sep/end 或空串。
+
+    与 git 自身口径一致：只认**行首**标记；`=======` 必须是整行七个等号
+    （允许尾随空格），避免把 Markdown 的八等号分隔线误判成冲突。
+    """
+    body = line.rstrip("\r\n")
+    if body.startswith("<<<<<<<"):
+        return "start"
+    if body.startswith("|||||||"):
+        return "base"
+    if body.startswith(">>>>>>>"):
+        return "end"
+    if body == "=======" or body.startswith("======= "):
+        return "sep"
+    return ""
+
+
+def _marker_label(line: str, width: int = 7) -> str:
+    return line.rstrip("\r\n")[width:].strip()
+
+
+def _hard_markers(text: str) -> int:
+    """统计不依赖成对结构的硬标记（start/base/end），用于解析失败时的保守计数。"""
+    return sum(1 for line in text.splitlines() if _marker_kind(line) in ("start", "base", "end"))
+
+
+def parse_conflict_markers(text: str) -> dict[str, Any]:
+    """把冲突文件拆成块。支持普通合并标记与 diff3（额外 `|||||||` 基准段）。
+
+    返回 `{ok, blocks, markers, reason}`。任何未闭合、嵌套、孤立标记都回
+    `ok:false` —— 不猜、不自动修补，由界面引导用户手动解决。
+    """
+    lines = text.splitlines(keepends=True)
+    blocks: list[dict[str, Any]] = []
+    index = 0
+    while index < len(lines):
+        kind = _marker_kind(lines[index])
+        if kind != "start":
+            if kind in ("base", "sep", "end"):
+                return {
+                    "ok": False,
+                    "blocks": blocks,
+                    "markers": _hard_markers(text),
+                    "reason": f"第 {index + 1} 行出现孤立的冲突标记",
+                }
+            index += 1
+            continue
+
+        start_index = index
+        start_line = index + 1
+        ours_label = _marker_label(lines[index])
+        ours: list[str] = []
+        base: list[str] = []
+        theirs: list[str] = []
+        section = "ours"
+        seen_base = False
+        seen_sep = False
+        base_label = ""
+        theirs_label = ""
+        index += 1
+        end_index = -1
+        while index < len(lines):
+            kind = _marker_kind(lines[index])
+            if kind == "start":
+                return {
+                    "ok": False,
+                    "blocks": blocks,
+                    "markers": _hard_markers(text),
+                    "reason": f"第 {index + 1} 行出现嵌套冲突标记（上一块从第 {start_line} 行开始）",
+                }
+            if kind == "base" and section == "ours" and not seen_base:
+                seen_base = True
+                section = "base"
+                base_label = _marker_label(lines[index])
+                index += 1
+                continue
+            if kind == "sep" and section in ("ours", "base") and not seen_sep:
+                seen_sep = True
+                section = "theirs"
+                index += 1
+                continue
+            if kind == "end":
+                if not seen_sep:
+                    return {
+                        "ok": False,
+                        "blocks": blocks,
+                        "markers": _hard_markers(text),
+                        "reason": f"第 {start_line} 行开始的冲突块缺少分隔线",
+                    }
+                end_index = index
+                theirs_label = _marker_label(lines[index])
+                break
+            if section == "ours":
+                ours.append(lines[index])
+            elif section == "base":
+                base.append(lines[index])
+            else:
+                theirs.append(lines[index])
+            index += 1
+
+        if end_index < 0:
+            return {
+                "ok": False,
+                "blocks": blocks,
+                "markers": _hard_markers(text),
+                "reason": f"第 {start_line} 行开始的冲突块未闭合",
+            }
+
+        blocks.append(
+            {
+                "index": len(blocks),
+                "startIndex": start_index,
+                "endIndex": end_index,
+                "startLine": start_line,
+                "endLine": end_index + 1,
+                "ours": "".join(ours),
+                "theirs": "".join(theirs),
+                "base": "".join(base),
+                "oursLabel": ours_label,
+                "theirsLabel": theirs_label,
+                "baseLabel": base_label,
+                "hasBase": seen_base,
+                "oursLines": len(ours),
+                "theirsLines": len(theirs),
+                "baseLines": len(base),
+                "markersComplete": True,
+            }
+        )
+        index = end_index + 1
+
+    markers = sum(3 + (1 if block["hasBase"] else 0) for block in blocks)
+    return {"ok": True, "blocks": blocks, "markers": markers, "reason": ""}
+
+
+def markers_left(text: str) -> int:
+    """还有多少处冲突标记（供「标记已解决」前置校验）。
+
+    解析成功时按完整块的标记行数计；解析失败时保守统计 start/base/end，
+    宁可拦住一次「看起来干净但结构残缺」的文件，也不放行未解决的冲突。
+    """
+    parsed = parse_conflict_markers(text)
+    if parsed.get("ok"):
+        return int(parsed.get("markers") or 0)
+    return _hard_markers(text)
+
+
+def _join_sections(left: str, right: str) -> str:
+    """拼接两段文本；任一侧不以换行结尾时补一个，避免把两行粘成一行。"""
+    if not left:
+        return right
+    if not right:
+        return left
+    if not left.endswith(("\n", "\r")):
+        left += "\n"
+    return left + right
+
+
+def resolve_conflict_text(text: str, choices: Iterable[str]) -> dict[str, Any]:
+    """按每块的 ours/theirs/both 选择重组文本。**只算不写**。"""
+    if not isinstance(choices, (list, tuple)):
+        return {"ok": False, "reason": "choices 必须是数组"}
+    picked = list(choices)
+    parsed = parse_conflict_markers(text)
+    if not parsed.get("ok"):
+        return {"ok": False, "reason": parsed.get("reason") or "冲突标记无法解析"}
+    blocks = parsed.get("blocks") or []
+    if not blocks:
+        return {"ok": False, "reason": "未找到可解决的冲突块"}
+    if len(picked) != len(blocks):
+        return {
+            "ok": False,
+            "reason": f"需要 {len(blocks)} 个选择，实际收到 {len(picked)} 个",
+        }
+
+    normalized: list[str] = []
+    for offset, choice in enumerate(picked):
+        value = str(choice or "").strip().lower()
+        if value not in _CONFLICT_CHOICES:
+            return {"ok": False, "reason": f"第 {offset + 1} 个选择非法：{choice!r}"}
+        normalized.append(value)
+
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    cursor = 0
+    counts = {"ours": 0, "theirs": 0, "both": 0}
+    for block, choice in zip(blocks, normalized):
+        out.extend(lines[cursor : block["startIndex"]])
+        if choice == "ours":
+            out.append(block["ours"])
+        elif choice == "theirs":
+            out.append(block["theirs"])
+        else:
+            out.append(_join_sections(block["ours"], block["theirs"]))
+        counts[choice] += 1
+        cursor = block["endIndex"] + 1
+    out.extend(lines[cursor:])
+    new_text = "".join(out)
+
+    left = markers_left(new_text)
+    if left:
+        return {
+            "ok": False,
+            "reason": f"重组后仍有 {left} 处冲突标记，未写入",
+            "markers": left,
+        }
+    return {"ok": True, "text": new_text, "counts": counts, "blocks": len(blocks)}
+
+
+def _stages(root: Path, rel: str) -> dict[str, bool]:
+    """冲突三方在索引里的存在性（base=1 / ours=2 / theirs=3）。"""
+    ok, out, _, _ = _git(
+        root, ["-c", "core.quotePath=false", "ls-files", "-u", "--", rel]
+    )
+    found: set[int] = set()
+    if ok:
+        for line in out.splitlines():
+            meta = line.split("\t", 1)[0].split()
+            if len(meta) >= 3:
+                try:
+                    found.add(int(meta[2]))
+                except ValueError:
+                    continue
+    return {"base": 1 in found, "ours": 2 in found, "theirs": 3 in found}
+
+
+def _operation(root: Path) -> str:
+    """当前进行中的合并类操作：merge / rebase / cherry-pick / revert / 空。"""
+    markers = (
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    )
+    for marker, label in markers:
+        ok, out, _, _ = _git(root, ["rev-parse", "--git-path", marker])
+        if not ok or not out.strip():
+            continue
+        path = Path(out.strip())
+        if not path.is_absolute():
+            path = root / path
+        if path.exists():
+            return label
+    return ""
+
+
+def conflict_detail(root: str | Path, rel: str, max_chars: int = 200_000) -> dict[str, Any]:
+    """读一个冲突文件并解析成块；二进制 / 删除冲突 / 无标记都如实标不可自动解决。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason)
+    rel = str(rel or "").strip()
+    if not rel:
+        return {"available": True, "solvable": False, "reason": "未指定文件"}
+
+    conflicts = unmerged(root)
+    if rel not in conflicts:
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": "该文件当前不在冲突状态",
+        }
+
+    abs_path = root / rel
+    if not abs_path.is_file():
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": "冲突文件不存在（可能是删除/修改冲突），请手动处理后标记已解决",
+            "stages": _stages(root, rel),
+            "operation": _operation(root),
+        }
+
+    limit = max(4_096, int(max_chars))
+    try:
+        with abs_path.open("rb") as handle:
+            raw = handle.read(limit * 4 + 1)
+    except OSError as exc:
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": f"读取冲突文件失败：{exc}",
+        }
+
+    if b"\x00" in raw:
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": "二进制冲突无法在界面内自动解决，请在终端处理后标记已解决",
+            "binary": True,
+            "stages": _stages(root, rel),
+            "operation": _operation(root),
+        }
+
+    truncated_bytes = len(raw) > limit * 4
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": "冲突文件不是 UTF-8 文本，无法在界面内自动解决",
+            "stages": _stages(root, rel),
+            "operation": _operation(root),
+        }
+
+    truncated = truncated_bytes or len(text) > limit
+    if len(text) > limit:
+        text = text[:limit]
+
+    parsed = parse_conflict_markers(text)
+    stages = _stages(root, rel)
+    operation = _operation(root)
+    if not parsed.get("ok"):
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": parsed.get("reason") or "冲突标记无法解析，请手动解决",
+            "markers": markers_left(text),
+            "stages": stages,
+            "operation": operation,
+            "truncated": truncated,
+        }
+
+    blocks = parsed.get("blocks") or []
+    if not blocks:
+        return {
+            "available": True,
+            "solvable": False,
+            "path": rel,
+            "reason": "未找到冲突标记（可能已手动解决，或是删除/二进制冲突）",
+            "markers": 0,
+            "stages": stages,
+            "operation": operation,
+            "truncated": truncated,
+        }
+
+    return {
+        "available": True,
+        "solvable": True,
+        "path": rel,
+        "operation": operation,
+        "stages": stages,
+        "blocks": blocks,
+        "markers": parsed.get("markers") or 0,
+        "truncated": truncated,
+        "chars": len(text),
+    }
+
+
 # --------------------------------------------------------------------------- diff
 def _summarize(diff: str) -> tuple[int, int, int]:
     """数出 (文件数, 新增行, 删除行)。"""
@@ -370,6 +733,667 @@ def log(root: str | Path, limit: int = 10) -> dict[str, Any]:
     return {"available": True, "commits": commits}
 
 
+# --------------------------------------------------------------------------- 历史与详情（M21）
+_HISTORY_FMT = "%H%x1f%h%x1f%an%x1f%ae%x1f%ad%x1f%P%x1f%D%x1f%s"
+_SHOW_FMT = "%H%x1f%h%x1f%an%x1f%ae%x1f%ad%x1f%P%x1f%D%x1f%s%x1f%b"
+
+
+def _refs(value: str) -> list[str]:
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
+
+
+def _parents(value: str) -> list[str]:
+    return [item for item in (value or "").split() if item]
+
+
+def _parse_history(out: str) -> list[dict[str, Any]]:
+    """把 `_HISTORY_FMT` 的输出拆成提交列表（字段以 `\\x1f` 分隔）。"""
+    commits: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\x1f", 7)
+        if len(parts) != 8:
+            continue
+        hash_, short, author, email, date, parents, refs, subject = parts
+        commits.append(
+            {
+                "hash": hash_,
+                "short": short,
+                "author": author,
+                "email": email,
+                "date": date,
+                "parents": _parents(parents),
+                "refs": _refs(refs),
+                "subject": subject,
+            }
+        )
+    return commits
+
+
+def history(
+    root: str | Path,
+    limit: int = 50,
+    skip: int = 0,
+    path: str | None = None,
+    ref: str = "HEAD",
+) -> dict[str, Any]:
+    """提交列表（只读）。额外取一条用于判断 `hasMore`，不静默截断分页。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason, commits=[])
+    if not valid_revision(ref):
+        return {
+            "available": True,
+            "commits": [],
+            "limit": limit,
+            "skip": skip,
+            "nextSkip": skip,
+            "hasMore": False,
+            "reason": "修订号非法",
+        }
+    limit = max(1, min(int(limit or 50), 500))
+    skip = max(0, int(skip or 0))
+
+    ok, head, _, _ = _git(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    if not ok or not head.strip():
+        return {
+            "available": True,
+            "commits": [],
+            "limit": limit,
+            "skip": skip,
+            "nextSkip": skip,
+            "hasMore": False,
+            "reason": "仓库还没有任何提交",
+        }
+
+    argv = [
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--no-color",
+        "--date=iso-strict",
+        f"--pretty=format:{_HISTORY_FMT}",
+        "-n",
+        str(limit + 1),
+        "--skip",
+        str(skip),
+        ref,
+    ]
+    if path:
+        argv.extend(["--", str(path)])
+    ok, out, _, err = _git(root, argv)
+    if not ok:
+        return {
+            "available": True,
+            "commits": [],
+            "limit": limit,
+            "skip": skip,
+            "nextSkip": skip,
+            "hasMore": False,
+            "reason": err,
+        }
+
+    commits = _parse_history(out)
+
+    has_more = len(commits) > limit
+    commits = commits[:limit]
+    return {
+        "available": True,
+        "commits": commits,
+        "limit": limit,
+        "skip": skip,
+        "nextSkip": skip + len(commits),
+        "hasMore": has_more,
+    }
+
+
+def _split_rename(text: str) -> tuple[str, str]:
+    """解析 numstat 里的重命名路径：`old => new` 或 `dir/{old => new}/file`。"""
+    if " => " not in text:
+        return "", text
+    if "{" in text and "}" in text:
+        prefix, rest = text.split("{", 1)
+        middle, suffix = rest.split("}", 1)
+        old, new = middle.split(" => ", 1)
+        return prefix + old + suffix, prefix + new + suffix
+    old, new = text.split(" => ", 1)
+    return old, new
+
+
+def show(root: str | Path, ref: str, max_chars: int = 400_000) -> dict[str, Any]:
+    """单次提交详情（只读）：元数据 + 文件清单 + 补丁（按字符预算截断）。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason)
+    ref = str(ref or "").strip() or "HEAD"
+    if not valid_revision(ref):
+        return {"available": True, "ok": False, "reason": "修订号非法"}
+
+    ok, head, _, _ = _git(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    if not ok or not head.strip():
+        return {"available": True, "ok": False, "reason": "仓库还没有任何提交"}
+
+    ok, out, _, err = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "-s",
+            "--no-color",
+            "--date=iso-strict",
+            f"--pretty=format:{_SHOW_FMT}",
+            ref,
+        ],
+    )
+    if not ok:
+        return {"available": True, "ok": False, "reason": err}
+    parts = out.split("\x1f", 8)
+    if len(parts) < 8:
+        return {"available": True, "ok": False, "reason": "提交信息解析失败"}
+    hash_, short, author, email, date, parents, refs, subject = parts[:8]
+    body = parts[8] if len(parts) > 8 else ""
+
+    files: list[dict[str, Any]] = []
+    ok_ns, name_status, _, _ = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--no-color",
+            "--name-status",
+            "--format=",
+            ref,
+        ],
+    )
+    if ok_ns:
+        for line in name_status.splitlines():
+            columns = line.split("\t")
+            if len(columns) < 2:
+                continue
+            status = columns[0].strip()
+            if status.startswith(("R", "C")) and len(columns) >= 3:
+                old_path, path = columns[1], columns[2]
+            else:
+                old_path, path = "", columns[1]
+            files.append(
+                {
+                    "path": path,
+                    "oldPath": old_path,
+                    "status": status[:1],
+                    "added": 0,
+                    "removed": 0,
+                    "binary": False,
+                }
+            )
+
+    counts: dict[str, tuple[str, str]] = {}
+    ok_num, numstat, _, _ = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--no-color",
+            "--numstat",
+            "--format=",
+            ref,
+        ],
+    )
+    if ok_num:
+        for line in numstat.splitlines():
+            columns = line.split("\t")
+            if len(columns) < 3:
+                continue
+            _old, new_path = _split_rename(columns[2])
+            counts[new_path] = (columns[0], columns[1])
+
+    total_added = 0
+    total_removed = 0
+    for item in files:
+        pair = counts.get(item["path"]) or (
+            counts.get(item["oldPath"]) if item["oldPath"] else None
+        )
+        if pair:
+            added, removed = pair
+            item["binary"] = added == "-" or removed == "-"
+            item["added"] = 0 if item["binary"] else _int(added)
+            item["removed"] = 0 if item["binary"] else _int(removed)
+        total_added += item["added"]
+        total_removed += item["removed"]
+
+    ok_patch, patch, _, _ = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--format=",
+            ref,
+        ],
+    )
+    if not ok_patch:
+        patch = ""
+    limit = max(4_096, int(max_chars))
+    truncated = len(patch) > limit
+    if truncated:
+        patch = patch[:limit]
+
+    return {
+        "available": True,
+        "ok": True,
+        "ref": ref,
+        "commit": {
+            "hash": hash_,
+            "short": short,
+            "author": author,
+            "email": email,
+            "date": date,
+            "parents": _parents(parents),
+            "refs": _refs(refs),
+            "subject": subject,
+            "body": body,
+        },
+        "files": files,
+        "patch": patch,
+        "truncated": truncated,
+        "added": total_added,
+        "removed": total_removed,
+    }
+
+
+# ---------------------------------------------------------------- 历史深挖（M22）
+# 全部只读：逐行归属 / 文件历史（追改名）/ 修订对比 / 拓扑图。
+# ref 一律过 valid_revision，路径由宿主先过 PathGuard；不接收任意 git 选项。
+_BLAME_HEAD_RE = re.compile(r"^(\^?[0-9a-f]{40}) (\d+) (\d+)(?: (\d+))?$")
+
+
+def _author_date(epoch: str, tz: str) -> str:
+    """blame 的 `<epoch>` + `<±hhmm>` 转 ISO 8601；解析失败回空串。"""
+    try:
+        seconds = int(epoch)
+    except (TypeError, ValueError):
+        return ""
+    offset = 0
+    match = re.match(r"^([+-])(\d{2})(\d{2})$", (tz or "").strip())
+    if match:
+        sign = 1 if match.group(1) == "+" else -1
+        offset = sign * (int(match.group(2)) * 60 + int(match.group(3)))
+    try:
+        stamp = datetime.fromtimestamp(seconds, timezone(timedelta(minutes=offset)))
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return stamp.isoformat()
+
+
+def blame(
+    root: str | Path,
+    rel: str,
+    ref: str = "HEAD",
+    max_chars: int = 200_000,
+) -> dict[str, Any]:
+    """整文件逐行归属（只读）。按完整行累计字符截断，绝不切半行。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason, ok=False, lines=[])
+    path_text = str(rel or "").strip()
+    revision = str(ref or "HEAD").strip() or "HEAD"
+    if not path_text:
+        return {"available": True, "ok": False, "reason": "path 不能为空", "lines": []}
+    if not valid_revision(revision):
+        return {"available": True, "ok": False, "reason": "修订号非法", "lines": []}
+    limit = max(4_096, int(max_chars))
+    ok, out, _stderr, why = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "color.ui=false",
+            "blame",
+            "--line-porcelain",
+            revision,
+            "--",
+            path_text,
+        ],
+    )
+    if not ok:
+        return {"available": True, "ok": False, "reason": why, "lines": []}
+    # git blame 对二进制不会报错，按输出里的 NUL 判定并如实降级。
+    if "\x00" in out:
+        return {
+            "available": True,
+            "ok": False,
+            "reason": "二进制文件无法逐行归属",
+            "lines": [],
+        }
+
+    metas: dict[str, dict[str, str]] = {}
+    current = ""
+    final_line = 0
+    rows: list[dict[str, Any]] = []
+    chars = 0
+    truncated = False
+    for line in out.splitlines():
+        head = _BLAME_HEAD_RE.match(line)
+        if head:
+            current = head.group(1).lstrip("^")
+            final_line = int(head.group(3))
+            continue
+        if line.startswith("\t"):
+            code = line[1:]
+            if chars + len(code) + 1 > limit:
+                truncated = True
+                break
+            meta = metas.get(current) or {}
+            rows.append(
+                {
+                    "line": final_line,
+                    "hash": current,
+                    "short": current[:7],
+                    "author": meta.get("author", ""),
+                    "email": meta.get("email", ""),
+                    "date": meta.get("date", ""),
+                    "summary": meta.get("summary", ""),
+                    "code": code,
+                }
+            )
+            chars += len(code) + 1
+            continue
+        if line.startswith("author-mail "):
+            metas.setdefault(current, {})["email"] = line[12:].strip().strip("<>")
+        elif line.startswith("author-time "):
+            metas.setdefault(current, {})["epoch"] = line[12:].strip()
+        elif line.startswith("author-tz "):
+            meta = metas.setdefault(current, {})
+            meta["date"] = _author_date(meta.get("epoch", ""), line[10:].strip())
+        elif line.startswith("author "):
+            metas.setdefault(current, {})["author"] = line[7:].strip()
+        elif line.startswith("summary "):
+            metas.setdefault(current, {})["summary"] = line[8:].strip()
+
+    return {
+        "available": True,
+        "ok": True,
+        "path": path_text,
+        "ref": revision,
+        "lines": rows,
+        "truncated": truncated,
+        "chars": chars,
+    }
+
+
+def file_history(
+    root: str | Path,
+    rel: str,
+    limit: int = 50,
+    skip: int = 0,
+    ref: str = "HEAD",
+) -> dict[str, Any]:
+    """单文件提交历史（`--follow` 追改名，只读）。只支持单路径。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason, commits=[], follow=True)
+    path_text = str(rel or "").strip()
+    revision = str(ref or "HEAD").strip() or "HEAD"
+    limit = max(1, min(int(limit or 50), 500))
+    skip = max(0, int(skip or 0))
+    base = {
+        "available": True,
+        "commits": [],
+        "limit": limit,
+        "skip": skip,
+        "nextSkip": skip,
+        "hasMore": False,
+        "follow": True,
+    }
+    if not path_text:
+        return {**base, "reason": "path 不能为空"}
+    if not valid_revision(revision):
+        return {**base, "reason": "修订号非法"}
+    if not _has_head(root):
+        return {**base, "reason": "仓库还没有任何提交"}
+
+    ok, out, _stderr, why = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--follow",
+            "--no-color",
+            "--date=iso-strict",
+            f"--pretty=format:{_HISTORY_FMT}",
+            # `--follow` 与 `--skip` 组合会丢失分页，改为多取 skip 条后在本地切片。
+            "-n",
+            str(limit + 1 + skip),
+            revision,
+            "--",
+            path_text,
+        ],
+    )
+    if not ok:
+        return {**base, "reason": why}
+    commits = _parse_history(out)[skip:]
+    has_more = len(commits) > limit
+    commits = commits[:limit]
+    return {
+        **base,
+        "commits": commits,
+        "nextSkip": skip + len(commits),
+        "hasMore": has_more,
+    }
+
+
+def _commit_hash(root: Path, ref: str) -> str:
+    """把一个已过白名单的修订号解析成提交 hash；不存在回空串。"""
+    ok, out, _stderr, _why = _git(
+        root, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]
+    )
+    return out.strip() if ok else ""
+
+
+def compare(
+    root: str | Path,
+    base: str,
+    head: str,
+    max_chars: int = 400_000,
+) -> dict[str, Any]:
+    """任意两个修订之间的差异（只读）：文件清单 + 计数 + 补丁。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason, ok=False, files=[])
+    base_ref = str(base or "").strip()
+    head_ref = str(head or "").strip()
+    if not base_ref or not head_ref:
+        return {
+            "available": True,
+            "ok": False,
+            "reason": "base 与 head 都不能为空",
+            "files": [],
+        }
+    for label, ref in (("base", base_ref), ("head", head_ref)):
+        if not valid_revision(ref):
+            return {
+                "available": True,
+                "ok": False,
+                "reason": f"{label} 修订号非法",
+                "files": [],
+            }
+    base_sha = _commit_hash(root, base_ref)
+    head_sha = _commit_hash(root, head_ref)
+    if not base_sha or not head_sha:
+        missing = base_ref if not base_sha else head_ref
+        return {
+            "available": True,
+            "ok": False,
+            "reason": f"未知修订：{missing}",
+            "files": [],
+        }
+
+    same = base_sha == head_sha
+    result: dict[str, Any] = {
+        "available": True,
+        "ok": True,
+        "same": same,
+        "base": {"ref": base_ref, "short": base_sha[:7]},
+        "head": {"ref": head_ref, "short": head_sha[:7]},
+        "files": [],
+        "patch": "",
+        "truncated": False,
+        "added": 0,
+        "removed": 0,
+    }
+    if same:
+        return result
+
+    files: list[dict[str, Any]] = []
+    ok_ns, name_status, _stderr, _why = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--name-status",
+            "--find-renames",
+            base_sha,
+            head_sha,
+        ],
+    )
+    if ok_ns:
+        for line in name_status.splitlines():
+            columns = line.split("\t")
+            if len(columns) < 2:
+                continue
+            status = columns[0].strip()
+            if status.startswith(("R", "C")) and len(columns) >= 3:
+                old_path, path = columns[1], columns[2]
+            else:
+                old_path, path = "", columns[1]
+            files.append(
+                {
+                    "path": path,
+                    "oldPath": old_path,
+                    "status": status[:1],
+                    "added": 0,
+                    "removed": 0,
+                    "binary": False,
+                }
+            )
+
+    counts: dict[str, tuple[str, str]] = {}
+    ok_num, numstat, _stderr, _why = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--numstat",
+            "--find-renames",
+            base_sha,
+            head_sha,
+        ],
+    )
+    if ok_num:
+        for line in numstat.splitlines():
+            columns = line.split("\t")
+            if len(columns) < 3:
+                continue
+            _old, new_path = _split_rename(columns[2])
+            counts[new_path] = (columns[0], columns[1])
+
+    total_added = 0
+    total_removed = 0
+    for item in files:
+        pair = counts.get(item["path"]) or (
+            counts.get(item["oldPath"]) if item["oldPath"] else None
+        )
+        if pair:
+            added, removed = pair
+            item["binary"] = added == "-" or removed == "-"
+            item["added"] = 0 if item["binary"] else _int(added)
+            item["removed"] = 0 if item["binary"] else _int(removed)
+        total_added += item["added"]
+        total_removed += item["removed"]
+
+    ok_patch, patch, _stderr, _why = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            base_sha,
+            head_sha,
+        ],
+    )
+    if not ok_patch:
+        patch = ""
+    limit = max(4_096, int(max_chars))
+    truncated = len(patch) > limit
+    if truncated:
+        patch = patch[:limit]
+
+    result.update(
+        {
+            "files": files,
+            "patch": patch,
+            "truncated": truncated,
+            "added": total_added,
+            "removed": total_removed,
+        }
+    )
+    return result
+
+
+def graph(root: str | Path, limit: int = 50, ref: str = "HEAD") -> dict[str, Any]:
+    """分支拓扑的等宽文本图（只读）。服务端不解析图形语义。"""
+    root = Path(root)
+    reason = _repo_reason(root)
+    if reason:
+        return _unavailable(reason, lines=[])
+    revision = str(ref or "HEAD").strip() or "HEAD"
+    limit = max(1, min(int(limit or 50), 500))
+    base = {"available": True, "lines": [], "limit": limit, "ref": revision}
+    if not valid_revision(revision):
+        return {**base, "reason": "修订号非法"}
+    if not _has_head(root):
+        return {**base, "reason": "仓库还没有任何提交"}
+
+    ok, out, _stderr, why = _git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--graph",
+            "--no-color",
+            "--date=short",
+            "--pretty=format:%h %ad %d %s",
+            "-n",
+            str(limit),
+            revision,
+        ],
+    )
+    if not ok:
+        return {**base, "reason": why}
+    lines = [line for line in out.splitlines() if line.strip()]
+    return {**base, "lines": lines}
+
+
 def snapshot(root: str | Path) -> dict[str, Any]:
     """一次取齐面板需要的全部信息（status + branches + log）。
 
@@ -437,6 +1461,24 @@ def valid_refname(name: str) -> bool:
     ):
         return False
     return True
+
+
+_HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
+_HEAD_REV_RE = re.compile(r"^HEAD(?:[~^]\d*)?$")
+
+
+def valid_revision(ref: str) -> bool:
+    """修订号白名单：HEAD/HEAD~N/HEAD^N、合法分支名、4..40 位十六进制。
+
+    历史与提交详情都只读，但仍要挡住前导 `-` 这类「看起来像选项」的输入，
+    以及与 `git log -- path` 混淆的 `..` 区间。
+    """
+    text = (ref or "").strip()
+    if not text or len(text) > 200:
+        return False
+    if _HEAD_REV_RE.match(text) or _HEX_REV_RE.match(text):
+        return True
+    return valid_refname(text)
 
 
 def stage(root: str | Path, paths: Iterable[str] | None = None, all: bool = False) -> dict[str, Any]:
@@ -615,16 +1657,23 @@ __all__ = [
     "branch_switch",
     "branches",
     "commit",
+    "conflict_detail",
     "diff",
     "discard",
+    "history",
     "is_repo",
     "log",
+    "markers_left",
+    "parse_conflict_markers",
     "pull_ff",
     "push",
+    "resolve_conflict_text",
+    "show",
     "snapshot",
     "stage",
     "status",
     "unmerged",
     "unstage",
     "valid_refname",
+    "valid_revision",
 ]

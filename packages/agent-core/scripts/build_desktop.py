@@ -44,6 +44,7 @@ AGENT_CORE = ROOT / "packages" / "agent-core"
 DESKTOP = ROOT / "apps" / "desktop"
 ELECTRON_DIST = DESKTOP / "node_modules" / "electron" / "dist"
 BACKEND_DIR = DESKTOP / "resources" / "backend"
+BUILTIN_KEY_FILE = AGENT_CORE / "agent_core" / "update" / "_builtin.py"
 BUILD_DIR = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist" / "desktop"
 # electron-builder 的输出目录（见 apps/desktop/package.json 的 build.directories.output）
@@ -106,6 +107,37 @@ def write_backend_manifest(dest_dir: Path, version: str) -> Path:
 
 
 # --------------------------------------------------------------------- 步骤一
+def install_update_pubkey(path: str | None) -> Path:
+    """把发布公钥写成内核的**构建期内置公钥**（`agent_core/update/_builtin.py`）。
+
+    这是更新链路的信任锚：没写进去，发行版的「检查更新」会 fail-closed 失败。
+    因此未指定 `--update-pubkey` 时显式写回 None，并由调用方打印显著警告 ——
+    宁可让构建日志刺眼，也不要静默产出一个更新永远不可用的安装包。
+    """
+    if str(AGENT_CORE) not in sys.path:
+        sys.path.insert(0, str(AGENT_CORE))
+    from agent_core.update.keys import parse_pubkey
+
+    document = None
+    if path:
+        source = Path(path).expanduser()
+        if not source.is_file():
+            raise SystemExit(f"--update-pubkey 指向的文件不存在: {source}")
+        try:
+            document = parse_pubkey(json.loads(source.read_text(encoding="utf-8")))
+        except ValueError as exc:
+            raise SystemExit(f"--update-pubkey 不是合法 JSON: {source}") from exc
+
+    published = json.dumps(document, ensure_ascii=False, indent=4) if document else "None"
+    BUILTIN_KEY_FILE.write_text(
+        '"""构建期内置公钥（由 scripts/build_desktop.py 生成，不要手改）。"""\n'
+        "\nfrom __future__ import annotations\n\nfrom typing import Any\n\n"
+        f"PUBKEY: dict[str, Any] | None = {published}\n",
+        encoding="utf-8",
+    )
+    return BUILTIN_KEY_FILE
+
+
 def build_backend(python: str = sys.executable) -> Path:
     """PyInstaller onefile 打包。返回产物路径。"""
     ui_dir = AGENT_CORE / "agent_core" / "host" / "ui"
@@ -309,6 +341,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--installer", action="store_true", help="只出 Windows 安装包（NSIS）")
     parser.add_argument("--out", help="分发目录输出路径（默认 dist/desktop/<自动命名>）")
     parser.add_argument("--python", default=sys.executable, help="用于 PyInstaller 的解释器")
+    parser.add_argument(
+        "--update-pubkey",
+        help="发布公钥 JSON（治理面 GET /api/v1/client/releases 导出的 pubkey）；"
+        "不给则发行版不含可信公钥，客户端检查更新必然失败",
+    )
     args = parser.parse_args(argv)
 
     version = core_version()
@@ -320,6 +357,12 @@ def main(argv: list[str] | None = None) -> int:
     do_dist = args.dist or bare
 
     if do_backend:
+        install_update_pubkey(args.update_pubkey)
+        if not args.update_pubkey:
+            print(
+                "[警告] 未指定 --update-pubkey：本次构建的内嵌后端不含可信公钥，"
+                "客户端「检查更新」会一直失败（fail-closed）。"
+            )
         build_backend(args.python)
     if do_dist:
         out = Path(args.out).resolve() if args.out else None

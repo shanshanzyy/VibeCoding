@@ -142,26 +142,76 @@ class CompactHarness(unittest.TestCase):
 
 
 class CompactConfigTest(CompactHarness):
-    """C4.1：开关是给运维用的，所以环境变量那一面也得钉住。"""
+    """C4.1 / B2：三态开关是给运维用的，所以环境变量那一面也得钉住。"""
 
-    def test_off_by_default(self) -> None:
+    def test_auto_by_default(self) -> None:
         # 干净的进程环境：不能被开发机上的 export 影响，所以先清掉
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VIBE_COMPACT_ON_TRIM", None)
             config = Config.load(self.ws)
-        self.assertFalse(config.compact_on_trim, "C4 必须默认关，否则等于偷偷加成本")
+        self.assertEqual(
+            config.compact_on_trim, "auto", "默认 auto：摘要失败仍裁剪，主流程不受影响"
+        )
 
-    def test_env_var_turns_it_on_and_off(self) -> None:
-        for raw, expected in (("1", True), ("true", True), ("0", False), ("", False)):
+    def test_env_var_accepts_three_states_and_legacy_bools(self) -> None:
+        cases = (
+            ("off", "off"),
+            ("auto", "auto"),
+            ("always", "always"),
+            # 旧部署的布尔值：0 = 关，1 = 当年「开启摘要」的行为（失败仍裁剪）
+            ("0", "off"),
+            ("false", "off"),
+            ("1", "auto"),
+            ("true", "auto"),
+            ("", "auto"),
+        )
+        for raw, expected in cases:
             with self.subTest(value=raw):
                 with mock.patch.dict(os.environ, {"VIBE_COMPACT_ON_TRIM": raw}):
                     self.assertEqual(Config.load(self.ws).compact_on_trim, expected)
+
+    def test_invalid_mode_is_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {"VIBE_COMPACT_ON_TRIM": "sometimes"}):
+            with self.assertRaises(ConfigError):
+                Config.load(self.ws)
 
     def test_typo_in_override_is_rejected(self) -> None:
         """字段名写错要报错 —— 静默忽略会让调用方以为自己开了摘要。"""
         with self.assertRaises(ConfigError) as ctx:
             Config.load(self.ws, compact_on_trm=True)
         self.assertIn("compact_on_trm", str(ctx.exception))
+
+
+class CompactFailureTest(CompactHarness):
+    """B2：摘要失败时 auto 与 always 必须走出不同的结局。"""
+
+    def test_auto_falls_back_to_plain_trim(self) -> None:
+        client = ScriptedClient(summary_error=RuntimeError("上游 500"))
+        agent = self._agent(client, compact="auto")
+        self._pad(agent, 6)
+
+        agent._trim_context()
+
+        self.assertEqual(len(client.summary_prompts), 1)
+        self.assertEqual(agent.stats.trimmed, LEGACY_TRIMMED, "auto 失败仍要裁剪")
+        self.assertEqual(self._summary_bodies(agent), [])
+        self.assertTrue(
+            any("摘要失败" in note for note in agent._notices),
+            "失败必须让用户看见，而不是静默变短",
+        )
+
+    def test_always_keeps_context_when_summary_fails(self) -> None:
+        client = ScriptedClient(summary_error=RuntimeError("上游 500"))
+        agent = self._agent(client, compact="always")
+        self._pad(agent, 6)
+        before = len(agent.messages)
+
+        agent._trim_context()
+
+        self.assertEqual(agent.stats.trimmed, 0, "always 失败宁可不裁")
+        self.assertEqual(len(agent.messages), before, "历史必须原样保留")
+        self.assertEqual(self._summary_bodies(agent), [])
+        self.assertTrue(any("always" in note for note in agent._notices))
 
 
 class CompactDisabledTest(CompactHarness):

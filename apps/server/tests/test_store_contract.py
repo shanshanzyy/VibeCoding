@@ -432,8 +432,22 @@ class StoreContractTests:
         rows = _audit_rows(_uid(), _uid(), 2, team=team)
         rows[1]["event_type"] = "FileRead"
         self.store.insert_audit_events(rows)
+
+        # review.run 的 payload 内带 severity_high；汇总要额外给出该列，
+        # 供治理面概览的「审查严重问题」卡片直接取用。
+        review = _audit_rows(_uid(), _uid(), 1, team=team, base_ts=5_000)
+        review[0]["event_type"] = "review.run"
+        review[0]["payload"] = {"files": 2, "issues": 3, "severity_high": 2, "ms": 9}
+        _, review[0]["hash"] = link(GENESIS, review[0]["payload"])
+        self.store.insert_audit_events(review)
+
         summary = {r["event_type"]: int(r["n"]) for r in self.store.audit_summary(team_id=team)}
-        self.assertEqual(summary, {"ToolCall": 1, "FileRead": 1})
+        self.assertEqual(summary, {"ToolCall": 1, "FileRead": 1, "review.run": 1})
+
+        review_row = next(
+            r for r in self.store.audit_summary(team_id=team) if r["event_type"] == "review.run"
+        )
+        self.assertEqual(int(review_row["severity_high"]), 2)
 
     # ------------------------------------------------------------ 吊销 / 清理
     def test_revoked_jti_and_purge(self) -> None:

@@ -277,6 +277,57 @@ class Store(ABC):
     def revoke_release(self, release_id: str, now: int) -> bool:
         """撤销一条发布。返回 False 表示不存在或已撤销。"""
 
+    # ============================================================== 任务下发
+    @abstractmethod
+    def insert_task(
+        self,
+        task_id: str,
+        *,
+        device_id: str,
+        created_by: str,
+        prompt: str,
+        ttl_seconds: int,
+        now: int,
+    ) -> Row:
+        """登记一条待领取任务。prompt 正文只服务下发链路，不进审计。"""
+
+    @abstractmethod
+    def get_task(self, task_id: str) -> Row | None: ...
+
+    @abstractmethod
+    def list_tasks(
+        self,
+        *,
+        device_id: str = "",
+        created_by: str = "",
+        state: str = "",
+        limit: int = 100,
+    ) -> list[Row]:
+        """按设备/创建者/状态筛选，按创建时间倒序。"""
+
+    @abstractmethod
+    def claim_task(self, device_id: str, now: int) -> Row | None:
+        """**原子**领取该设备最早的一条 pending 任务；没有则返回 None。
+
+        必须用带条件的 UPDATE 一次完成「选中 + 置为 claimed」，否则同设备
+        两个轮询线程会领到同一条任务。
+        """
+
+    @abstractmethod
+    def finish_task(
+        self, task_id: str, *, state: str, summary: str, error: str, now: int
+    ) -> bool:
+        """推进任务状态。只接受 claimed→running 与 claimed/running→succeeded/failed；
+        条件不满足时不写入并返回 False。"""
+
+    @abstractmethod
+    def cancel_task(self, task_id: str, now: int) -> bool:
+        """取消一条 pending/claimed 任务；终态不受影响并返回 False。"""
+
+    @abstractmethod
+    def expire_tasks(self, now: int) -> int:
+        """把超过 created_at+ttl_seconds 的未终态任务置为 expired，返回条数。"""
+
     @abstractmethod
     def revoke_access_jti(self, jti: str, expires_at: int, now: int) -> None: ...
 
@@ -432,7 +483,11 @@ class Store(ABC):
 
     @abstractmethod
     def audit_summary(self, *, team_id: str = "", since: int = 0) -> list[Row]:
-        """按事件类型聚合，用于用量与合规视图。"""
+        """按事件类型聚合，用于用量与合规视图。
+
+        每行至少含 `event_type / n / last_ts`；`review.run` 行额外带
+        `severity_high`（该类型事件 payload 内 severity_high 的求和）。
+        """
 
     @abstractmethod
     def server_chain(self, device_id: str, *, limit: int = 1000) -> list[Row]:

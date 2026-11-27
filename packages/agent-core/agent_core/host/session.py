@@ -36,13 +36,26 @@ import shlex
 import shutil
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
 from .. import gitinfo
+from .. import navigation
+from .. import search as search_core
 from ..audit import digest, record_session_end, record_session_start, verify_chain
+from ..diagnostics import (
+    LOGS,
+    TIMING,
+    app_info,
+    safe_config,
+    safe_path,
+    safe_url,
+    scrub_obj,
+    scrub_text,
+)
 from ..config import Config
 from ..context import build_refs_prompt
 from ..context.images import identify_image, to_message_parts
@@ -69,7 +82,7 @@ from ..llm import (
 )
 from ..loop import Agent, AgentHooks, ApprovalRequest, RunStats
 from ..memory import MemoryStore
-from ..lsp.manager import _uri_to_path, get_manager
+from ..lsp.manager import _uri_to_path, _workspace_edit_files, get_manager
 from ..mcp.client import McpError as McpClientError
 from ..mcp.manager import get_manager as get_mcp_manager
 from ..mcp.registry import (
@@ -80,7 +93,18 @@ from ..mcp.registry import (
     _to_server as _parse_mcp_server,
 )
 from ..preview_media import draft_rank
+from ..review import (
+    ModelReview,
+    build_materials,
+    build_review_messages,
+    normalize_path,
+    parse_diff,
+    parse_model_output,
+    reconcile_verdict,
+    run_rules,
+)
 from ..sandbox import Risk
+from ..execution import ExecTimeout, run_capture
 from ..remote.connection import RemoteConnection, make_connection
 from ..remote.degrade import is_remote_workspace, remote_degraded
 from ..remote.errors import RemoteConfigError, RemoteError
@@ -244,16 +268,30 @@ def _remote_listing_text(ns_path: str, entries: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _clip_completion_lines(text: str, max_lines: int) -> str:
+    """块补全的行数硬上限（M35-E1）。``max_lines <= 0`` 原样返回。"""
+    if max_lines <= 0:
+        return text
+    lines = text.split("\n")
+    if len(lines) <= max_lines:
+        return text
+    return "\n".join(lines[:max_lines])
+
+
 def _completion_cache_key(
-    rel: str, prefix: str, suffix: str, limit: int, fim: bool
+    rel: str, prefix: str, suffix: str, limit: int, fim: bool, mode: str = ""
 ) -> str:
     """补全缓存键：把「影响结果的全部输入」并进指纹。
 
     开关 FIM / 改 token 上限 / 换上下文都改变结果，因此必须一起参与哈希 ——
     否则改了配置却命中旧缓存，用户会看到「设置没生效」。换模型由调用方
-    `invalidate_completion_cache()` 覆盖。
+    `invalidate_completion_cache()` 覆盖。``mode`` 只在块补全时传入，
+    行内模式保持原有指纹形态。
     """
-    return digest(f"{rel}\x00{prefix}\x00{suffix}\x00{limit}\x00{int(fim)}")
+    raw = f"{rel}\x00{prefix}\x00{suffix}\x00{limit}\x00{int(fim)}"
+    if mode:
+        raw += f"\x00{mode}"
+    return digest(raw)
 
 
 # 重命名新名称的长度上限。标识符没这么长，设上限是为了挡住「整段代码当名字」。
@@ -547,6 +585,10 @@ class Session:
             # 远程设备（M10）：默认关 —— 不配置时工具清单逐字节不变。
             # 写/执行类恒 REVIEW，只读类恒 SAFE（remote_grep 除外）。
             remote=config.remote_enabled,
+            # Spec 驱动开发（M35-D）：默认关 —— 不配置时工具清单逐字节不变。
+            spec=config.spec_enabled,
+            # 办公产物（M35-G）：默认关 —— 关着时工具清单逐字节不变。
+            artifacts=config.artifact_enabled,
         )
         self.approval_timeout = approval_timeout
         self._client = client  # resume 重建 Agent 时要用同一个客户端
@@ -573,6 +615,16 @@ class Session:
         # 重命名草稿缓存（E5）：token -> 服务端缓存的逐文件编辑结果。
         # 与 `_rewrites` 同一理由：前端回传正文一律不被信任，token 才是唯一凭据。
         self._renames: dict[str, dict[str, Any]] = {}
+        # 代码操作草稿缓存（M19）：token -> 服务端缓存的逐文件编辑结果。
+        # 与 `_renames` 同构、同生命周期（落盘即失效、切工作区即清空）。
+        self._actions: dict[str, dict[str, Any]] = {}
+        # 补全附带编辑草稿缓存（M35-E1）：token -> 逐文件编辑结果。
+        # 与 `_actions` 同构、同生命周期；只在补全增强开启时才会写入。
+        self._completion_edits: dict[str, dict[str, Any]] = {}
+        # 终端输出快照（M35-E2）：浏览器持有回滚缓冲、服务端从不常驻正文，
+        # 因此由界面把「用户选中的那一段」推上来，这里只保留有限几条短期快照。
+        # token -> {"label": str, "text": str}；先进先出，最多 8 条。
+        self._term_snapshots: dict[str, dict[str, str]] = {}
         # 审批期草稿缓存（P1-2）：token -> {approvalId, files{rel: 正文}, primary, ...}。
         # **只存内存、只活一次审批**（审批解决即整体丢弃）。它是全项目唯一一个
         # 「内容由模型产生、却尚未落盘」的对外读取面，因此边界必须窄：
@@ -583,6 +635,12 @@ class Session:
         # 补全去重缓存（D3+）：digest -> (monotonic_ts, payload)。仅内存、不落盘、
         # 不跨会话；命中直接复用，省掉一次模型调用（详见 complete()）。
         self._completions: dict[str, tuple[float, dict[str, Any]]] = {}
+        # 本地代码审查缓存（M35-E / R2）：source -> {diffSha, rules, model}。
+        # 按 diffSha 失效 —— 文件一变旧意见立即丢弃，绝不拿旧结论套新改动；
+        # 只存内存、不落盘，reset 时清空。意见正文不出机（ADR-006）。
+        self._review_cache: dict[str, dict[str, Any]] = {}
+        # 审查与 Agent 任务互斥；同一时刻也只允许一场审查（见 _review_begin）。
+        self._review_run_lock = threading.Lock()
         # 会话标题（A2）取用户原文，而不是带引用块的前置提示 ——
         # 否则每条会话的标题都会变成「[引用上下文] 用户引用了 N 项内容」。
         self._title_hint: str = ""
@@ -601,6 +659,19 @@ class Session:
         # 终端进程由进程内单例管理（见 terminal/manager.py）；这里不持管理器实例，
         # 避免切工作区时把别的会话的终端一起误关。
         self._term_ids: set[str] = set()
+
+        # 调试器（M17 / ADR-044）：默认关 —— `VIBE_DEBUG=0` 时管理器为 None，
+        # 端点 fail-closed、无子进程、无新事件，行为与未实现前**逐字节一致**。
+        # 惰性建（首次用到才加载 debug.json），与 watcher / 任务池同生命周期。
+        self._debug: Any | None = None
+
+        # 扩展目录（M17 / ADR-045）：默认关 —— `VIBE_EXTENSIONS=0` 时不加载清单、
+        # 无端点、无页签；安装 / 启停 / 移除全部复用 MCP 配置通道。
+        self._extensions: Any | None = None
+
+        # 本地分发（M35-C）：默认关 —— `VIBE_DISTRIBUTION=0` 时不导入模块、
+        # 无端点、无页签、不读写任何包。
+        self._distribution: Any | None = None
 
         # 治理面接入（M3）：桌面端后端与 CLI 走同一装配入口。
         # 用户在环境变量里配置 VIBE_SERVER_URL 并用 CLI 登录过，
@@ -623,6 +694,8 @@ class Session:
         self._collaboration = None
         self._collaboration_lock = threading.RLock()
         self._collaboration_approval_lock = threading.Lock()
+        # Spec 驱动开发（M35-D）：惰性构造；关闭时不导入 spec 包。
+        self._spec_service = None
         self.agent = Agent(
             config=config,
             registry=self.registry,
@@ -718,6 +791,33 @@ class Session:
                 # start() 内做「装载定义 + 重启补跑」，再起常驻线程。
                 self.scheduler.start()
 
+        # 治理面任务下发（D2）：默认关 —— `VIBE_TASK_DISPATCH=0` 时无线程、
+        # 无请求，行为与未实现前**逐字节一致**。开启后轮询治理面领取任务，
+        # 只投只读后台任务池（不新增 shell / 写盘通道）。未接入治理面或池
+        # 未启用时不启动并明说原因（fail-closed，不静默降级）。
+        self.dispatcher: Any | None = None
+        if self.agent.config.task_dispatch_enabled:
+            governance_client = getattr(self.governance, "client", None)
+            if self.tasks is None:
+                self._notices.append(
+                    "任务下发未启动：需要先开启 VIBE_ASYNC_AGENT=1"
+                    "（下发任务只投只读后台任务池）。"
+                )
+            elif governance_client is None:
+                self._notices.append(
+                    "任务下发未启动：本机尚未接入治理面"
+                    "（配置 VIBE_SERVER_URL 并完成登录）。"
+                )
+            else:
+                from ..dispatch import TaskDispatcher
+
+                self.dispatcher = TaskDispatcher(
+                    client=governance_client,
+                    pool=self.tasks,
+                    interval=self.agent.config.task_dispatch_interval,
+                )
+                self.dispatcher.start()
+
         # 远程设备工作面（M11）：默认关 —— `VIBE_REMOTE=0` 时不暴露任何远程
         # 端点、界面不渲染「远程」面板，行为与未实现前**逐字节一致**。状态层
         # **惰性建**（首次用到才分配），与 watcher / 任务池同生命周期 —— 切工作区
@@ -790,7 +890,29 @@ class Session:
 
     def _on_task_state(self, payload: dict[str, Any]) -> None:
         """后台任务状态变化 → 广播 `task.state` 事件给界面（M9-D）。"""
+        # 定时任务投出后，这里的终态要回填给对应 job，否则界面永远停在
+        # 「已触发」——用户看不出这次到底成功还是失败。非定时任务的
+        # taskId 匹配不到任何 job，record_result 直接返回 False。
+        scheduler = self.scheduler
+        if scheduler is not None:
+            scheduler.record_result(
+                str(payload.get("taskId") or ""), str(payload.get("state") or "")
+            )
         self.bus.publish(P.event(P.TASK_STATE, **payload))
+        # M35-F：终态顺带发一条连接器通知。失败完全吞掉，绝不影响任务本身。
+        state = str(payload.get("state") or "")
+        if state in ("succeeded", "failed"):
+            try:
+                self.connector_notify(
+                    "task.done" if state == "succeeded" else "task.failed",
+                    "后台任务完成" if state == "succeeded" else "后台任务失败",
+                    fields={
+                        "status": state,
+                        "taskId": str(payload.get("taskId") or ""),
+                    },
+                )
+            except Exception:  # noqa: BLE001 —— 通知不参与主流程
+                pass
 
     def _on_job_state(self, payload: dict[str, Any]) -> None:
         """定时任务状态变化 → 广播 `schedule.state` 事件给界面（M10）。"""
@@ -837,6 +959,11 @@ class Session:
         scheduler, self.scheduler = self.scheduler, None
         if scheduler is not None:
             scheduler.stop()
+        # 任务下发（D2）：先停轮询线程，再关任务池 —— 反过来的话，轮询线程
+        # 可能在池已关之后还 submit，落成一条永远失败的回报。
+        dispatcher, self.dispatcher = self.dispatcher, None
+        if dispatcher is not None:
+            dispatcher.stop()
         # 多智能体讨论（M14-C）：给正在跑的讨论发停止信号，让它在回合边界
         # 收尾成 stopped 并落盘 —— 守护线程不 join，但不会有人在关掉的会话上
         # 再写事件（引擎的 on_event 只走 bus，bus 生命周期由 HostServer 管）。
@@ -861,6 +988,14 @@ class Session:
         tunnels, self._tunnels = self._tunnels, None
         if tunnels is not None:
             tunnels.close_all()
+        # 调试会话（M17 / ADR-044）：会话收尾必须先停调试 —— 适配器与被调试
+        # 程序是两棵真实进程树，不能跟着「丢」在进程里（同终端的收尾纪律）。
+        debug, self._debug = self._debug, None
+        if debug is not None:
+            try:
+                debug.stop("exit")
+            except Exception:  # noqa: BLE001 — 收尾失败不能拖住工作区切换
+                pass
         term_ids, self._term_ids = set(self._term_ids), set()
         if term_ids:
             manager = get_terminal_manager()
@@ -920,6 +1055,125 @@ class Session:
         if self.tasks is None:
             return False
         return self.tasks.cancel(task_id)
+
+    def task_board(self) -> dict[str, Any]:
+        """`GET /api/tasks/board`：后台任务的**只读**聚合视图（M35-E5）。
+
+        只做投影，不新增任何执行通道：排队位次由提交顺序派生，依赖与产物
+        只读自协作计划与既有变更集；任务正文（prompt）**不出现**在任何字段里
+        （ADR-006），因此重试按钮在界面上恒不显示，改为提示原因。
+        """
+        cfg = self.agent.config
+        if not cfg.task_board_enabled:
+            raise ValueError("任务看板未启用（VIBE_TASK_BOARD=0）")
+
+        tasks = [dict(item) for item in self.task_list()]
+        counts = {
+            "pending": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
+        queued = 0
+        for item in tasks:
+            state = str(item.get("state") or "")
+            counts[state] = counts.get(state, 0) + 1
+            if state == "pending":
+                queued += 1
+                item["queuePosition"] = queued
+            else:
+                item["queuePosition"] = 0
+            # 重试视图：只标记「值得重试」，但不提供正文 —— 正文不外露，
+            # 所以界面不出现「用原 prompt 重试」按钮（不新增执行通道）。
+            item["retryable"] = state in ("failed", "cancelled")
+            item["promptAvailable"] = False
+
+        dependencies: dict[str, Any] = {
+            "available": False,
+            "reason": "协作计划未启用或不存在",
+            "projects": [],
+        }
+        outputs: list[dict[str, Any]] = []
+        if cfg.collaboration_enabled:
+            try:
+                service = self.collaboration_service()
+                projects: list[dict[str, Any]] = []
+                for summary in service.summaries(limit=10):
+                    try:
+                        project = service.get(str(summary.get("id") or ""))
+                    except Exception:  # noqa: BLE001 —— 单条坏记录不拖垮看板
+                        continue
+                    steps = [
+                        {
+                            "id": str(task.get("id") or ""),
+                            "role": str(task.get("role") or ""),
+                            "state": str(task.get("state") or "pending"),
+                            "dependsOn": [
+                                str(dep) for dep in (task.get("dependsOn") or [])
+                            ],
+                            "attempt": int(task.get("attempt") or 0),
+                            "maxAttempts": int(task.get("maxAttempts") or 1),
+                        }
+                        for task in (project.get("tasks") or [])
+                        if isinstance(task, dict)
+                    ]
+                    projects.append(
+                        {
+                            "id": str(project.get("id") or ""),
+                            "state": str(project.get("state") or ""),
+                            "steps": steps,
+                        }
+                    )
+                dependencies = {"available": True, "reason": "", "projects": projects}
+                # 已应用协作记录的产物清单（只读文件名，不回正文）。
+                # 记录里的 `files` 是对象列表（name/path/status/...），不是字符串集合。
+                for record_path in sorted(
+                    (service.root / "applied").glob("*.json")
+                )[:50]:
+                    try:
+                        record = json.loads(record_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    entries = record.get("files") or []
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries:
+                        rel = entry.get("name") if isinstance(entry, dict) else entry
+                        if isinstance(rel, str) and rel:
+                            outputs.append({"path": rel, "source": "collaboration"})
+            except Exception as exc:  # noqa: BLE001 —— 看板是只读投影，坏数据降级
+                dependencies = {
+                    "available": False,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                    "projects": [],
+                }
+
+        for change in self.agent.ctx.changes_by_file():
+            outputs.append(
+                {
+                    "path": change["path"],
+                    "added": change["added"],
+                    "removed": change["removed"],
+                    "source": "session",
+                }
+            )
+
+        # 产物按路径去重：协作交付与本会话变更可能指向同一文件。会话条目在后，
+        # 覆盖同路径的协作条目（保留 diff 统计），位置不变。
+        merged: dict[str, dict[str, Any]] = {}
+        for item in outputs:
+            merged[str(item["path"])] = item
+        outputs = list(merged.values())
+
+        return {
+            "enabled": self.tasks is not None,
+            "reason": "" if self.tasks is not None else "后台任务未启用（VIBE_ASYNC_AGENT=0）",
+            "tasks": tasks,
+            "counts": counts,
+            "dependencies": dependencies,
+            "outputs": outputs,
+        }
 
     # ------------------------------------------------------------------ 定时任务（M10）
     def _require_scheduler(self) -> Scheduler:
@@ -993,12 +1247,28 @@ class Session:
     # 不返回空列表 —— 「静默回空」会让用户以为档案丢了。
     def _require_multi_agent(self) -> None:
         if not self.agent.config.multi_agent_enabled:
-            raise AgentError("多智能体讨论未启用（VIBE_MULTI_AGENT=0）")
+            raise AgentError("多智能体讨论未启用（可在设置面板开启，或设 VIBE_MULTI_AGENT=1）")
 
     def _agent_store(self) -> "AgentStore":
         from ..agents.store import AgentStore, store_path_for
 
         return AgentStore.load(store_path_for(self.agent.config))
+
+    def _collaboration_profiles(self) -> dict[str, dict[str, str]]:
+        """协作可用的档案快照（M32-A）：只读、失败回空。
+
+        刻意不播种默认档案：协作不是档案管理入口，不能因为跑一场任务就
+        往用户工作区写 `agents.json`。
+        """
+        try:
+            store = self._agent_store()
+        except Exception:   # noqa: BLE001 — 档案坏了也不能阻断协作
+            return {}
+        return {
+            profile.id: {"name": profile.name, "role": profile.role,
+                         "systemPrompt": profile.system_prompt}
+            for profile in store.list() if profile.enabled
+        }
 
     def agent_profiles(self) -> dict[str, Any]:
         """`GET /api/agents`：档案列表 + 当前可用的只读工具名。"""
@@ -1006,6 +1276,8 @@ class Session:
 
         self._require_multi_agent()
         store = self._agent_store()
+        # 不再播种内置三角色（M35-A）：角色由议题自动识别，或由用户手动创建；
+        # 已存在的档案不删除、不改写。
         return {
             "enabled": True,
             "agents": [profile.to_dict() for profile in store.list()],
@@ -1015,6 +1287,7 @@ class Session:
     def agent_save(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """`POST /api/agents`：新增或更新一条档案（落盘前校验，坏档案不落盘）。"""
         from ..agents.profile import (
+            AgentBackend,
             AgentProfile,
             AgentProfileError,
             readonly_tool_names,
@@ -1060,6 +1333,20 @@ class Session:
         )
         name = payload.get("name", existing.name if existing else "")
 
+        # M34-A：省略 backend = 保留原值；旧界面不带这个字段，
+        # 不能因为一次改名就把「外部发言后端」静默改回 builtin。
+        if "backend" in payload:
+            backend_raw = payload.get("backend")
+            if backend_raw is None:
+                backend = None
+            else:
+                try:
+                    backend = AgentBackend.from_dict(backend_raw)
+                except AgentProfileError as exc:
+                    raise AgentError(str(exc)) from exc
+        else:
+            backend = existing.backend if existing else None
+
         profile = AgentProfile(
             id=agent_id,
             name=str(name or "").strip(),
@@ -1067,6 +1354,7 @@ class Session:
             system_prompt=str(prompt or ""),
             tools=tools,
             enabled=enabled,
+            backend=backend,
         )
         try:
             validate_profile(
@@ -1092,6 +1380,101 @@ class Session:
             raise AgentError(f"智能体档案不存在：{agent_id}")
         store.save()
         return True
+
+    # -------------------------------------------------- 外部发言后端连接（M34-B）
+    def _agent_cli_allowed(self) -> tuple[str, ...]:
+        """用户级命令白名单。设置写坏时回落到默认，不阻断讨论。"""
+        from ..agents.backends import ALLOWED_COMMANDS, BackendError, parse_allowed_commands
+
+        raw = getattr(self.config, "agent_cli_allowed", "")
+        try:
+            return parse_allowed_commands(raw)
+        except BackendError:
+            return tuple(sorted(ALLOWED_COMMANDS))
+
+    def agent_backends(self) -> dict[str, Any]:
+        """`GET /api/agent-backends`：连接清单 + 白名单。
+
+        两条刻意与讨论执行不同的口径：
+
+        1. **坏 JSON 不抛 400**，而是回 `error` + 空列表 —— 界面需要一个
+           能看到原因并整份重写的机会；运行时仍然 fail-closed。
+        2. **未授权的条目也返回**（`allowed: false`），否则用户没法在界面上
+           修正它；保存时会被白名单挡住并给出明确提示。
+        """
+        from ..agents.backends import (
+            BackendError,
+            command_allowed,
+            connections_path,
+            load_connections,
+        )
+
+        self._require_multi_agent()
+        allowed = self._agent_cli_allowed()
+        payload: dict[str, Any] = {
+            "enabled": True,
+            "path": str(connections_path(self.config.workspace)),
+            "allowedCommands": list(allowed),
+            "backends": [],
+            "error": "",
+        }
+        try:
+            connections = load_connections(
+                self.config.workspace, allowed_commands=None
+            )
+        except BackendError as exc:
+            payload["error"] = str(exc)
+            return payload
+        for connection in connections.values():
+            item = connection.to_dict()
+            item["allowed"] = command_allowed(connection.command, allowed)
+            payload["backends"].append(item)
+        return payload
+
+    def agent_backends_save(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """`POST /api/agent-backends`：整份重写连接清单（先全量校验再原子替换）。"""
+        from ..agents.backends import BackendError, save_connections
+
+        self._require_multi_agent()
+        entries = payload.get("backends")
+        if not isinstance(entries, list):
+            raise AgentError("backends 需为数组")
+        allowed = self._agent_cli_allowed()
+        try:
+            saved = save_connections(
+                self.config.workspace, entries, allowed_commands=allowed
+            )
+        except BackendError as exc:
+            raise AgentError(str(exc)) from exc
+        self.agent.audit.record(
+            "multiagent.backend.save",
+            connections=sorted(saved),
+            count=len(saved),
+        )
+        return {"ok": True, **self.agent_backends()}
+
+    def agent_backend_test(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """`POST /api/agent-backends/test`：只读自检（版本 / 登录状态）。
+
+        只跑 `--version` 与 `codex login status`，不发真实发言，不消耗额度。
+        """
+        from ..agents.backends import BackendError, load_connections, probe_connection
+
+        self._require_multi_agent()
+        backend_id = str(payload.get("id") or "").strip()
+        if not backend_id:
+            raise AgentError("缺少连接 id")
+        try:
+            connections = load_connections(
+                self.config.workspace, allowed_commands=self._agent_cli_allowed()
+            )
+        except BackendError as exc:
+            raise AgentError(str(exc)) from exc
+        connection = connections.get(backend_id)
+        if connection is None:
+            raise AgentError(f"未找到外部后端连接：{backend_id}")
+        result = probe_connection(connection, workspace=self.config.workspace)
+        return {"ok": bool(result.get("ok")), "probe": result}
 
     # ------------------------------------------------------------------ 多智能体讨论（M14-C）
     def _discussion_store(self) -> "DiscussionStore":
@@ -1126,6 +1509,115 @@ class Session:
             "discussions": self._discussion_store().summaries(),
         }
 
+    def discussion_plan(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """`POST /api/discussions/plan`：按议题识别临时角色（不落盘）。
+
+        只做一次模型调用（失败时规划器自动走规则兜底），不写档案、不建讨论记录。
+        """
+        from ..agents.planner import plan_roles
+
+        self._require_multi_agent()
+        topic = str(payload.get("topic") or "").strip()
+        if not topic:
+            raise AgentError("议题不能为空")
+        try:
+            plan = plan_roles(topic, self.agent.client)
+        except ValueError as exc:
+            raise AgentError(str(exc)) from exc
+        return {
+            "ok": True,
+            "plan": {
+                "rationale": plan.rationale,
+                "source": plan.source,
+                "participants": [
+                    {"id": f"auto-{index}", **role.to_dict()}
+                    for index, role in enumerate(plan.participants, start=1)
+                ],
+                "moderator": {"id": "auto-host", **plan.moderator.to_dict()},
+            },
+        }
+
+    @staticmethod
+    def _valid_auto_id(agent_id: str) -> bool:
+        """临时角色 id 只允许 `auto-` 前缀（避免与用户档案冲突）。"""
+        if not agent_id.startswith("auto-") or len(agent_id) > 40:
+            return False
+        tail = agent_id[5:]
+        return bool(tail) and all(ch.isalnum() or ch in "-_" for ch in tail)
+
+    def _auto_profile(self, raw: Any, tools: tuple[str, ...]) -> "AgentProfile":
+        """把 plan 里的一项角色规整成临时档案；非法直接 400。"""
+        from ..agents.profile import (
+            MAX_NAME_CHARS,
+            MAX_PROMPT_BYTES,
+            MAX_ROLE_CHARS,
+            AgentProfile,
+        )
+
+        if not isinstance(raw, Mapping):
+            raise AgentError("plan 里的角色需为对象")
+        agent_id = str(raw.get("id") or "").strip()
+        if not self._valid_auto_id(agent_id):
+            raise AgentError("plan 里的角色 id 需形如 auto-1")
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            raise AgentError("plan 里的角色名称不能为空")
+        if len(name) > MAX_NAME_CHARS:
+            raise AgentError(f"plan 里的角色名称最多 {MAX_NAME_CHARS} 个字符")
+        prompt = str(raw.get("systemPrompt") or raw.get("system_prompt") or "")
+        if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+            raise AgentError(
+                f"plan 里的角色提示词最多 {MAX_PROMPT_BYTES // 1024} KB"
+            )
+        role = str(raw.get("role") or "").strip()
+        return AgentProfile(
+            id=agent_id,
+            name=name,
+            role=role[:MAX_ROLE_CHARS],
+            system_prompt=prompt,
+            tools=tools,
+            enabled=True,
+        )
+
+    def _plan_to_profiles(
+        self, raw: Any
+    ) -> tuple[list[str], str, list["AgentProfile"]]:
+        """校验请求里携带的 plan，返回（参与者 id、主持人 id、临时档案）。"""
+        from ..agents.profile import readonly_tool_names
+
+        if not isinstance(raw, Mapping):
+            raise AgentError("plan 需为对象")
+        raw_participants = raw.get("participants")
+        if not isinstance(raw_participants, (list, tuple)):
+            raise AgentError("plan.participants 需为数组")
+        if not 2 <= len(raw_participants) <= 4:
+            raise AgentError("plan.participants 需为 2–4 人")
+
+        tools = tuple(readonly_tool_names())
+        profiles: list[AgentProfile] = []
+        ids: list[str] = []
+        names: set[str] = set()
+        for item in raw_participants:
+            profile = self._auto_profile(item, tools)
+            if profile.id in ids:
+                raise AgentError(f"plan 里的角色 id 重复：{profile.id}")
+            if profile.name in names:
+                raise AgentError(f"plan 里的角色名称重复：{profile.name}")
+            ids.append(profile.id)
+            names.add(profile.name)
+            profiles.append(profile)
+
+        moderator = self._auto_profile(raw.get("moderator"), tools)
+        if moderator.id in ids:
+            # 主持人就是某位参与者：直接复用，不额外登记。
+            moderator_id = moderator.id
+        else:
+            if moderator.name in names:
+                raise AgentError(f"plan 里的角色名称重复：{moderator.name}")
+            profiles.append(moderator)
+            moderator_id = moderator.id
+        return ids, moderator_id, profiles
+
     def discussion_start(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """`POST /api/discussions`：开一场讨论（后台线程跑，立即返回 id）。
 
@@ -1150,11 +1642,17 @@ class Session:
                 "reused": True,
             }
         topic = str(payload.get("topic") or "").strip()
-        raw = payload.get("participants")
-        if not isinstance(raw, (list, tuple)):
-            raise AgentError("participants 需为数组")
-        participants = [str(item).strip() for item in raw if str(item).strip()]
-        moderator = str(payload.get("moderator") or "").strip()
+        raw_plan = payload.get("plan")
+        if raw_plan is not None:
+            # 自动识别模式：参与者 / 主持人以 plan 为准，忽略请求里的同名字段。
+            participants, moderator, extra_profiles = self._plan_to_profiles(raw_plan)
+        else:
+            raw = payload.get("participants")
+            if not isinstance(raw, (list, tuple)):
+                raise AgentError("participants 需为数组")
+            participants = [str(item).strip() for item in raw if str(item).strip()]
+            moderator = str(payload.get("moderator") or "").strip()
+            extra_profiles = []
         try:
             max_rounds = int(payload.get("maxRounds", payload.get("max_rounds", 3)))
         except (TypeError, ValueError) as exc:
@@ -1164,6 +1662,12 @@ class Session:
             or payload.get("speaker_policy")
             or "round_robin"
         )
+        raw_attachments = payload.get("attachments") or []
+        if not isinstance(raw_attachments, (list, tuple)):
+            raise AgentError("attachments 需为工作区相对路径数组")
+        attachments = [
+            str(item).strip() for item in raw_attachments if str(item).strip()
+        ]
         discussion_id = uuid.uuid4().hex[:12]
         with self._discussion_lock:
             self._reject_if_discussion_running()
@@ -1176,6 +1680,7 @@ class Session:
                     moderator=moderator,
                     max_rounds=max_rounds,
                     speaker_policy=speaker_policy,
+                    extra_profiles=extra_profiles,
                 )
             except DiscussionError as exc:
                 raise AgentError(str(exc)) from exc
@@ -1192,6 +1697,8 @@ class Session:
                     "max_rounds": max_rounds,
                     "speaker_policy": speaker_policy,
                     "request_id": request_id,
+                    "attachments": attachments,
+                    "extra_profiles": extra_profiles,
                 },
                 name=f"vibe-discussion-{discussion_id}",
                 daemon=True,
@@ -1385,6 +1892,8 @@ class Session:
         "discussion.observe": P.DISCUSSION_OBSERVE,
         "discussion.delta": P.DISCUSSION_DELTA,
         "discussion.consensus": P.DISCUSSION_CONSENSUS,
+        "discussion.vote": P.DISCUSSION_VOTE,
+        "discussion.evidence": P.DISCUSSION_EVIDENCE,
         "discussion.message": P.DISCUSSION_MESSAGE,
     }
 
@@ -1417,6 +1926,10 @@ class Session:
                 "agentId": str(turn.get("agentId") or ""),
                 "stance": str(turn.get("stance") or "unknown"),
                 "points": list(turn.get("points") or []),
+                "claim": str(turn.get("claim") or ""),
+                "confidence": float(turn.get("confidence") or 0.0),
+                "unsupported": bool(turn.get("unsupported", False)),
+                "evidenceIds": list(turn.get("evidenceIds") or []),
                 "chars": int(turn.get("chars") or 0),
                 "ok": bool(turn.get("ok", False)),
                 "errorKind": str(turn.get("error") or "").split(":", 1)[0].lower(),
@@ -2396,6 +2909,107 @@ class Session:
         )
         return {"ok": True, **result}
 
+    # ---- 预览反推源码（M35-E3）-------------------------------------------
+    def preview_resolve(
+        self,
+        path: str,
+        *,
+        data_source: str = "",
+        element_id: str = "",
+        selector: str = "",
+    ) -> dict[str, Any]:
+        """`POST /api/preview/resolve`：把预览里选中的元素定位到源码文件与行。
+
+        只有能给出「文件 + 行」才 `ok:true`；否则如实回原因与 DOM 路径，
+        绝不猜一个看起来合理的行号。两类来源：
+
+        1. 元素或祖先带 `data-source="rel:line"`（构建期/手写标注都行）；
+        2. 退而求其次，按元素的 `id` 属性在文件文本里做**首次**字符串匹配。
+
+        只读：不写盘、不改文件、不进审批。
+        """
+        cfg = self.agent.config
+        if not cfg.preview_source_map:
+            raise ValueError("预览反推源码未启用（VIBE_PREVIEW_SOURCE_MAP=0）")
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        rel = paths.relative(abs_path)
+        if not abs_path.is_file():
+            raise ValueError(f"{rel} 不存在或不是普通文件")
+
+        ds = str(data_source or "").strip()
+        if ds:
+            target, sep, line_text = ds.partition(":")
+            line = int(line_text) if sep and line_text.strip().isdigit() else 0
+            if sep and line > 0:
+                try:
+                    target_abs = paths.check_read(target)
+                except SandboxViolation:
+                    raise
+                if target_abs.is_file():
+                    target_rel = paths.relative(target_abs)
+                    self.agent.audit.record(
+                        "preview.resolve",
+                        path=target_rel,
+                        method="data-source",
+                        ok=True,
+                        line=line,
+                    )
+                    return {
+                        "ok": True,
+                        "path": target_rel,
+                        "line": line,
+                        "method": "data-source",
+                    }
+            # 标注存在但无效：明确失败，不继续猜。
+            self.agent.audit.record(
+                "preview.resolve", path=rel, method="data-source", ok=False, line=0
+            )
+            return {
+                "ok": False,
+                "reason": f"data-source 标注无效：{ds!r}（应为 <相对路径>:<行号>）",
+                "domPath": str(selector or ""),
+            }
+
+        eid = str(element_id or "").strip()
+        if eid:
+            try:
+                raw = abs_path.read_bytes()
+            except OSError as exc:
+                raise ValueError(f"读取 {rel} 失败：{exc}") from exc
+            if b"\x00" not in raw:
+                text = raw.decode("utf-8", errors="replace")
+                index = -1
+                for probe in (f'id="{eid}"', f"id='{eid}'"):
+                    found = text.find(probe)
+                    if found >= 0 and (index < 0 or found < index):
+                        index = found
+                if index >= 0:
+                    line = text.count("\n", 0, index) + 1
+                    self.agent.audit.record(
+                        "preview.resolve",
+                        path=rel,
+                        method="id-match",
+                        ok=True,
+                        line=line,
+                    )
+                    return {
+                        "ok": True,
+                        "path": rel,
+                        "line": line,
+                        "method": "id-match",
+                    }
+
+        reason = (
+            "未能定位到源码行（元素缺少 data-source 标注，且无可用 id）"
+            if not eid
+            else f'未能定位到源码行（文件 {rel} 中未找到 id="{eid}"）'
+        )
+        self.agent.audit.record(
+            "preview.resolve", path=rel, method="none", ok=False, line=0
+        )
+        return {"ok": False, "reason": reason, "domPath": str(selector or "")}
+
     # ------------------------------------------------------------------ 状态
     @property
     def state(self) -> str:
@@ -2456,6 +3070,24 @@ class Session:
                 "completionMaxTokens": cfg.completion_max_tokens,
                 "completionPrefixChars": cfg.completion_prefix_chars,
                 "completionSuffixChars": cfg.completion_suffix_chars,
+                # 补全增强（M35-E1）：默认 false —— 界面不请求块模式、
+                # 不渲染附带编辑确认条；两个 edits 端点同门 400。
+                "completionEnhancedEnabled": cfg.completion_enhanced,
+                "completionBlockLines": cfg.completion_block_lines,
+                # 上下文源扩展（M35-E2）：默认 false —— @ 提及不出现三类新候选。
+                "refsExtendedEnabled": cfg.context_refs_extended,
+                # 预览反推源码（M35-E3）：默认 false —— 不渲染「选取元素」入口。
+                "previewSourceMapEnabled": cfg.preview_source_map,
+                # 记忆自动写入（M35-E4）：false 时不注册 remember 工具（CLI）。
+                "memoryAutoWriteEnabled": cfg.memory_auto_write,
+                # 任务看板（M35-E5）：默认 false —— 不渲染看板视图、端点 400。
+                "taskBoardEnabled": cfg.task_board_enabled,
+                # 输入区 V2（Composer）：默认 false —— 不生成工具栏 DOM。
+                "composerV2Enabled": cfg.composer_v2,
+                # 审批模式：SAFE 级是否自动放行；REVIEW 恒人工确认（ADR-008）。
+                "autoApproveSafeEnabled": cfg.auto_approve_safe,
+                # 办公生态连接器（M35-F）：默认 false —— 界面不渲染连接器区块。
+                "connectorEnabled": cfg.connector_enabled,
                 # 交互式终端（M/P1-7）：false（VIBE_TERM=0）时界面隐藏整个终端入口
                 "terminalEnabled": cfg.terminal_enabled,
                 # 多模态输入（N/P1-10）：off（默认）时界面隐藏贴图/选图入口并提示开法；
@@ -2482,6 +3114,30 @@ class Session:
                 # 远程设备文件工作面（M11）：false（VIBE_REMOTE=0，默认）时界面隐藏
                 #「远程设备」页签入口 —— 与端点门控同一道门（无端点 / 无页签）。
                 "remoteEnabled": cfg.remote_enabled,
+                # 调试器 / 扩展目录（M17 / ADR-044、ADR-045）：默认 false ——
+                # 界面据此**不渲染**入口与页签；端点同门 fail-closed（400）。
+                "debugEnabled": cfg.debug_enabled,
+                "extensionsEnabled": cfg.extensions_enabled,
+                # 本地分发（M35-C）：默认 false —— 界面不渲染入口页签；
+                # 端点同门 fail-closed（400），且关着时不导入分发模块。
+                "distributionEnabled": cfg.distribution_enabled,
+                # Spec 驱动开发（M35-D）：默认 false —— 关着时无命令/工具/端点，
+                # 计划卡 payload 不带 spec 字段。
+                "specEnabled": cfg.spec_enabled,
+                # 扩展安装依赖 MCP（复用配置与重载通道）：目录可看，写入拒绝。
+                "mcpEnabled": cfg.mcp_enabled,
+                # 诊断与自愈（M20）：false 时界面不渲染「诊断」页签。
+                "diagnosticsEnabled": cfg.diagnostics_enabled,
+                "timingEnabled": cfg.timing_enabled,
+                # 办公套件四入口（P0 骨架）：各自独立门控活动栏按钮与 stub 端点
+                "officePptEnabled": cfg.office_ppt_enabled,
+                "officeMeetingEnabled": cfg.office_meeting_enabled,
+                "officeDocformatEnabled": cfg.office_docformat_enabled,
+                "officeConvertEnabled": cfg.office_convert_enabled,
+                "officeGjbEnabled": cfg.office_gjb_enabled,
+                "officeSecretEnabled": cfg.office_secret_enabled,
+                "officeQuizEnabled": cfg.office_quiz_enabled,
+                "officeProofEnabled": cfg.office_proof_enabled,
             },
             # 已加载的 Skill 工作流（M9-A）：只给 name + description（正文与来源不出机，
             # 供界面「运行 Skill…」命令面板枚举用）；关闭时恒为空列表。
@@ -2503,7 +3159,7 @@ class Session:
             "notices": list(self._notices),
             # 计划（P2-12）：运行态，但**页面刷新不能丢** —— 快照带出去，
             # 界面重新连接时直接铺回计划卡片（不落盘，见 protocol.py 的说明）。
-            "plan": self.agent.plan_snapshot(),
+            "plan": self._state_plan(),
             # 上下文用量（P2-17）：预算条的首帧数据 —— 界面重连后不必额外发
             # 一次请求就能画出「用在哪、还剩多少」。
             "context": self.agent.context_stats(),
@@ -2741,6 +3397,388 @@ class Session:
                     continue
         return {"passed": passed, "detail": detail, "path": str(path), "entries": entries}
 
+    # ------------------------------------------------------------------ 诊断与自愈（M20）
+    def _diagnostic_audit(self, limit: int) -> dict[str, Any]:
+        """审计摘要：整条链校验 + 事件计数 +（可选）最近 N 条原文。
+
+        与 `audit_report()` 的区别：这里额外给 `count` / `byEvent` / `lastTs`，
+        且路径与说明先过脱敏 —— 诊断包会离开进程。审计条目本身只有元数据
+        （ADR-006），但其中的绝对路径仍要换成 `~`。
+        """
+        path: Path = self.agent.config.audit_path
+        passed, detail = verify_chain(path)
+        entries: list[dict[str, Any]] = []
+        total = 0
+        by_event: dict[str, int] = {}
+        last_ts = ""
+        if path.exists():
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    total += 1
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    name = str(entry.get("event") or "")
+                    if name:
+                        by_event[name] = by_event.get(name, 0) + 1
+                    last_ts = str(entry.get("ts") or last_ts)
+                    if limit > 0:
+                        entries.append(entry)
+        if limit > 0:
+            entries = entries[-limit:]
+        return {
+            "passed": passed,
+            "detail": scrub_text(detail),
+            "path": safe_path(path),
+            "count": total,
+            "byEvent": dict(sorted(by_event.items())),
+            "lastTs": last_ts,
+            "entries": entries,
+        }
+
+    def _diagnostic_subsystems(self) -> dict[str, Any]:
+        """各子系统的只读状态快照。全部复用既有方法，不在这里重算。"""
+        cfg = self.agent.config
+        return {
+            "index": self.index_status(),
+            "lsp": self.lsp_status(),
+            "mcp": self.mcp_status(),
+            "update": self.update_view(),
+            "terminal": {"enabled": bool(cfg.terminal_enabled)},
+            "debug": {"enabled": bool(cfg.debug_enabled)},
+            "extensions": {"enabled": bool(cfg.extensions_enabled)},
+            "scheduler": {"enabled": self.scheduler is not None},
+            "tasks": {"enabled": self.tasks is not None},
+            "memory": {"enabled": self.memory is not None},
+        }
+
+    def diagnostics_overview(self) -> dict[str, Any]:
+        """`GET /api/diagnostics`：只读概览。不写审计、不落盘、不外发。"""
+        cfg = self.agent.config
+        if not bool(getattr(cfg, "diagnostics_enabled", True)):
+            return {
+                "enabled": False,
+                "available": False,
+                "reason": "诊断功能已关闭（VIBE_DIAGNOSTICS=0）",
+            }
+        describe = self.describe()
+        audit = self._diagnostic_audit(limit=0)
+        audit.pop("entries", None)
+        return {
+            "enabled": True,
+            "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
+            "app": app_info(),
+            "health": {"ready": True},
+            "session": {
+                "sessionId": str(describe.get("sessionId") or ""),
+                "workspace": safe_path(describe.get("workspace")),
+                "model": scrub_text(str(describe.get("model") or "")),
+                "baseUrl": safe_url(str(describe.get("baseUrl") or "")),
+                "state": str(describe.get("state") or ""),
+                "auditPath": safe_path(describe.get("auditPath")),
+            },
+            "config": safe_config(cfg),
+            "subsystems": self._diagnostic_subsystems(),
+            "audit": audit,
+            "timing": {"enabled": TIMING.enabled, "spans": TIMING.snapshot()},
+            "logs": LOGS.snapshot(int(cfg.diagnostics_log_chars)),
+        }
+
+    def diagnostics_bundle(self) -> dict[str, Any]:
+        """`POST /api/diagnostics/export`：回一份脱敏诊断包。
+
+        **只回 JSON，不落盘** —— 界面用 Blob 触发浏览器下载。服务端不新增
+        任何写盘路径，也不会把包发往任何远端。
+        """
+        cfg = self.agent.config
+        if not bool(getattr(cfg, "diagnostics_enabled", True)):
+            raise ValueError("诊断功能已关闭（VIBE_DIAGNOSTICS=0）")
+        overview = self.diagnostics_overview()
+        audit = self._diagnostic_audit(limit=int(cfg.diagnostics_audit_entries))
+        audit["entries"] = [scrub_obj(entry) for entry in audit.get("entries") or []]
+        bundle = dict(overview)
+        bundle["audit"] = audit
+        bundle["logs"] = LOGS.snapshot(int(cfg.diagnostics_log_chars))
+        text = json.dumps(bundle, ensure_ascii=False, sort_keys=True, default=str)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        # 审计只记「导出了多少段/多少字符」，不记包里任何内容（ADR-006）。
+        self.agent.audit.record(
+            "diagnostics.export",
+            sections=len(bundle),
+            chars=len(text),
+            audit_entries=len(audit["entries"]),
+            log_lines=len(bundle["logs"].get("lines") or []),
+        )
+        return {
+            "ok": True,
+            "format": "json",
+            "filename": f"vibe-diagnostics-{stamp}.json",
+            "bytes": len(text.encode("utf-8")),
+            "bundle": bundle,
+        }
+
+    def diagnostics_selfcheck(self) -> dict[str, Any]:
+        """`POST /api/diagnostics/selfcheck`：用户点击才跑的一轮主动探测。"""
+        cfg = self.agent.config
+        if not bool(getattr(cfg, "diagnostics_enabled", True)):
+            raise ValueError("诊断功能已关闭（VIBE_DIAGNOSTICS=0）")
+        started = time.perf_counter()
+        checks: list[dict[str, Any]] = []
+
+        def add(cid: str, label: str, status: str, detail: str) -> None:
+            checks.append(
+                {
+                    "id": cid,
+                    "label": label,
+                    "status": status,
+                    "detail": scrub_text(detail),
+                }
+            )
+
+        # 1) 模型服务可达性：复用既有探测口径，不另写一套。
+        from ..llm.openai_compat import probe_endpoint
+
+        try:
+            ok, detail = probe_endpoint(
+                cfg.base_url,
+                cfg.api_key,
+                timeout=min(5, max(1, cfg.request_timeout)),
+            )
+            add("model", "模型服务", "pass" if ok else "fail", detail)
+        except Exception as exc:  # noqa: BLE001 — 自检自身绝不能抛
+            add("model", "模型服务", "fail", f"{type(exc).__name__}: {exc}")
+
+        # 2) 工作区可读
+        workspace = cfg.workspace
+        try:
+            readable = workspace.is_dir() and os.access(workspace, os.R_OK)
+        except OSError:
+            readable = False
+        add("workspace", "工作区可读", "pass" if readable else "fail", str(workspace))
+
+        # 3) 状态目录可写：写一个探针文件后立即删，验证审计/会话库能落盘。
+        probe = workspace / ".vibe"
+        try:
+            probe.mkdir(parents=True, exist_ok=True)
+            token = probe / f".diag-probe-{os.getpid()}"
+            token.write_text("ok", encoding="utf-8")
+            token.unlink(missing_ok=True)
+            add("state_dir", "状态目录可写", "pass", str(probe))
+        except OSError as exc:
+            add("state_dir", "状态目录可写", "fail", f"{probe}：{exc}")
+
+        # 4) 审计链
+        passed, detail = verify_chain(cfg.audit_path)
+        add("audit", "审计链完整", "pass" if passed else "fail", detail)
+
+        # 5) 会话库
+        if self.store is None:
+            add("session_db", "会话库", "skip", "会话持久化未启用（VIBE_SESSION_PERSIST=0）")
+        elif self.store.recovered:
+            add(
+                "session_db",
+                "会话库",
+                "warn",
+                "上次打开时库损坏，已自动重建（旧会话不可恢复）",
+            )
+        else:
+            add("session_db", "会话库", "pass", "可正常读写")
+
+        # 6) git（warn 不 fail：不是 git 仓库照样能用）
+        if (workspace / ".git").exists():
+            add("git", "Git 仓库", "pass", "已检测到 .git")
+        else:
+            add(
+                "git",
+                "Git 仓库",
+                "warn",
+                "不是 git 仓库（不影响使用，但没有 diff / 提交能力）",
+            )
+
+        # 7) 语言服务器
+        try:
+            lsp = self.lsp_status()
+            mode = str(lsp.get("mode") or cfg.lsp_mode)
+            if mode == "off":
+                add("lsp", "语言服务器", "skip", "LSP 已关闭（VIBE_LSP=off）")
+            elif lsp.get("available"):
+                running = lsp.get("running") or []
+                add("lsp", "语言服务器", "pass", f"{len(running)} 个实例在运行")
+            else:
+                add(
+                    "lsp",
+                    "语言服务器",
+                    "warn",
+                    str(lsp.get("reason") or "未探测到可用的语言服务器"),
+                )
+        except Exception as exc:  # noqa: BLE001
+            add("lsp", "语言服务器", "warn", f"{type(exc).__name__}: {exc}")
+
+        # 8) 索引监听（只报状态，不在自检里重建）
+        try:
+            index = self.index_status()
+            if not cfg.index_watch:
+                add("index", "索引监听", "skip", "文件监听已关闭（VIBE_INDEX_WATCH=0）")
+            elif index.get("watching"):
+                add(
+                    "index",
+                    "索引监听",
+                    "pass",
+                    f"{index.get('files', 0)} 个文件已建索引",
+                )
+            else:
+                add(
+                    "index",
+                    "索引监听",
+                    "warn",
+                    "监听线程未运行，可在「一键修复」里重启",
+                )
+        except Exception as exc:  # noqa: BLE001
+            add("index", "索引监听", "warn", f"{type(exc).__name__}: {exc}")
+
+        # 9) MCP
+        try:
+            mcp = self.mcp_status()
+            if not mcp.get("enabled"):
+                add("mcp", "MCP 客户端", "skip", "MCP 未启用（VIBE_MCP=1 开启）")
+            elif mcp.get("configError"):
+                add("mcp", "MCP 客户端", "fail", str(mcp.get("configError")))
+            else:
+                servers = mcp.get("servers") or []
+                down = [s for s in servers if not s.get("available")]
+                add(
+                    "mcp",
+                    "MCP 客户端",
+                    "warn" if down else "pass",
+                    f"{len(servers)} 个 server，{len(down)} 个不可用",
+                )
+        except Exception as exc:  # noqa: BLE001
+            add("mcp", "MCP 客户端", "warn", f"{type(exc).__name__}: {exc}")
+
+        ms = int((time.perf_counter() - started) * 1000)
+        passed_n = sum(1 for c in checks if c["status"] == "pass")
+        warned = sum(1 for c in checks if c["status"] == "warn")
+        failed = sum(1 for c in checks if c["status"] == "fail")
+        skipped = sum(1 for c in checks if c["status"] == "skip")
+        self.agent.audit.record(
+            "diagnostics.selfcheck",
+            checks=len(checks),
+            passed=passed_n,
+            warned=warned,
+            failed=failed,
+            ms=ms,
+        )
+        return {
+            "ok": True,
+            "ms": ms,
+            "checks": checks,
+            "passed": passed_n,
+            "warned": warned,
+            "failed": failed,
+            "skipped": skipped,
+        }
+
+    def diagnostics_repair(self) -> dict[str, Any]:
+        """`POST /api/diagnostics/repair`：白名单自愈。
+
+        只调用**既有安全动作**：清 LSP 不可用标记、重载 MCP、原地重启索引
+        监听、复验审计链、报告会话库自愈标记。不 kill/重启进程、不执行外部
+        命令、不写工作区源码。每个动作独立成败，互不阻断。
+        """
+        cfg = self.agent.config
+        if not bool(getattr(cfg, "diagnostics_enabled", True)):
+            raise ValueError("诊断功能已关闭（VIBE_DIAGNOSTICS=0）")
+        started = time.perf_counter()
+        actions: list[dict[str, Any]] = []
+
+        def add(aid: str, label: str, ok: bool, detail: str) -> None:
+            actions.append(
+                {
+                    "id": aid,
+                    "label": label,
+                    "ok": bool(ok),
+                    "detail": scrub_text(detail),
+                }
+            )
+
+        # 1) LSP：只清「不可用」标记并重新探测，不 spawn 也不 kill。
+        if cfg.lsp_mode == "off":
+            add("lsp.reset", "重置语言服务器", True, "LSP 已关闭，跳过")
+        else:
+            try:
+                manager = get_manager()
+                manager.reset_availability()
+                status = manager.status(cfg)
+                running = status.get("running") or []
+                add(
+                    "lsp.reset",
+                    "重置语言服务器",
+                    True,
+                    f"已清空不可用标记；{len(running)} 个实例在运行",
+                )
+            except Exception as exc:  # noqa: BLE001
+                add("lsp.reset", "重置语言服务器", False, f"{type(exc).__name__}: {exc}")
+
+        # 2) MCP：复用既有 reload，不新写。
+        if not cfg.mcp_enabled:
+            add("mcp.reload", "重载 MCP 配置", True, "MCP 未启用，跳过")
+        else:
+            try:
+                status = self.mcp_reload()
+                add(
+                    "mcp.reload",
+                    "重载 MCP 配置",
+                    True,
+                    f"{len(status.get('servers') or [])} 个 server",
+                )
+            except Exception as exc:  # noqa: BLE001
+                add("mcp.reload", "重载 MCP 配置", False, f"{type(exc).__name__}: {exc}")
+
+        # 3) 索引监听：线程死了才原地重启（复用已建索引）。
+        watcher = self.watcher
+        if watcher is None:
+            add("index.restart", "重启索引监听", True, "索引监听未启用，跳过")
+        else:
+            try:
+                if watcher.status().get("watching"):
+                    add("index.restart", "重启索引监听", True, "监听线程正常，无需重启")
+                else:
+                    watcher.restart()
+                    add("index.restart", "重启索引监听", True, "监听线程已重启")
+            except Exception as exc:  # noqa: BLE001
+                add("index.restart", "重启索引监听", False, f"{type(exc).__name__}: {exc}")
+
+        # 4) 审计链复验（只读）
+        passed, detail = verify_chain(cfg.audit_path)
+        add("audit.reverify", "复验审计链", passed, detail)
+
+        # 5) 会话库：只报自愈标记，不重建、不删数据。
+        if self.store is None:
+            add("store.reopen", "会话库状态", True, "会话持久化未启用，跳过")
+        elif self.store.recovered:
+            add(
+                "store.reopen",
+                "会话库状态",
+                True,
+                "上次打开时库损坏，已自动重建（旧会话不可恢复）",
+            )
+        else:
+            add("store.reopen", "会话库状态", True, "会话库正常")
+
+        ms = int((time.perf_counter() - started) * 1000)
+        ok_count = sum(1 for a in actions if a["ok"])
+        self.agent.audit.record(
+            "diagnostics.repair",
+            actions=len(actions),
+            ok=ok_count,
+            failed=len(actions) - ok_count,
+            ms=ms,
+        )
+        return {"ok": ok_count == len(actions), "ms": ms, "actions": actions}
+
     def diffs(self) -> list[dict[str, Any]]:
         """本会话累计产生的 diff，按文件归并。"""
         return [
@@ -2754,25 +3792,279 @@ class Session:
             for change in self.agent.ctx.changes_by_file()
         ]
 
+    # ------------------------------------------------------------------ 本地代码审查（M35-E / R2）
+    # 引擎在 agent_core/review.py（R1），这里只做三件事：取改动、读文件内容、
+    # 缓存结果。判决纪律（规则定下限、模型不能单独放行）全在引擎里，本层不放宽。
+    # 意见与代码片段绝不进审计：复用既有 review.run，只记计数（ADR-006）。
+
+    def _review_source(self, source: Any) -> str:
+        value = str(source or "session").strip().lower()
+        if value not in ("session", "git"):
+            raise ValueError("source 必须是 session 或 git")
+        return value
+
+    def _review_paths(self, paths: Any) -> list[str]:
+        """可选的收窄路径：逐个过 PathGuard，越界 / 敏感路径直接拒绝。"""
+        if paths is None:
+            return []
+        if isinstance(paths, str):
+            paths = [p for p in paths.split(",") if p.strip()]
+        if not isinstance(paths, list):
+            raise ValueError("paths 必须是字符串数组")
+        rels: list[str] = []
+        for raw in paths:
+            target = self.agent.paths.check_read(str(raw))
+            rels.append(self.agent.paths.relative(target))
+        return rels
+
+    def _review_diff(self, source: str) -> tuple[str, bool, str]:
+        """取指定源的 diff 文本，返回 (diff, available, reason)。只读、无副作用。"""
+        if is_remote_workspace(self.agent.config):
+            raise ValueError("本地代码审查只支持本机工作区，远端工作区暂不支持")
+        if source == "git":
+            data = gitinfo.diff(self.agent.config.workspace, ref="HEAD")
+            if not data.get("available"):
+                return "", False, str(data.get("reason") or "不是 git 仓库")
+            return str(data.get("diff") or ""), True, ""
+        # 会话源：改动记录是 difflib 格式（没有 diff --git 分段头），
+        # 补上分段头再交给引擎；删除记录是纯「-」行，补全删除头。
+        parts: list[str] = []
+        for change in self.agent.ctx.changes_by_file():
+            rel = change.path
+            body = (change.diff or "").strip("\n")
+            header = f"diff --git a/{rel} b/{rel}"
+            if not body:
+                if change.created:
+                    parts.append(
+                        f"{header}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}"
+                    )
+                continue
+            lines = body.splitlines()
+            if any(line.startswith("--- ") for line in lines):
+                parts.append(f"{header}\n{body}")
+            elif all(line.startswith("-") for line in lines):
+                parts.append(
+                    f"{header}\ndeleted file mode 100644\n--- a/{rel}\n+++ /dev/null\n"
+                    f"@@ -1,{len(lines)} +0,0 @@\n{body}"
+                )
+            else:
+                parts.append(f"{header}\n{body}")
+        return "\n".join(parts), True, ""
+
+    def _review_contents(self, files: list) -> dict[str, str]:
+        """读改动涉及文件的「改动后」全文（语法检查与模型上下文用）。
+
+        读不到 / 超大的文件如实跳过 —— 引擎会退回仅凭 diff 判断，不假装读到了。
+        """
+        contents: dict[str, str] = {}
+        for item in files:
+            if item.is_deleted or item.is_binary:
+                continue
+            try:
+                target = self.agent.paths.check_read(item.path)
+                if not target.is_file() or target.stat().st_size > 2_000_000:
+                    continue
+                contents[item.path] = target.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, SandboxViolation):
+                continue
+        return contents
+
+    def _review_begin(self) -> None:
+        """与 Agent 任务互斥；同一时刻也只允许一场审查。"""
+        with self._lock:
+            if self._state != P.STATE_IDLE:
+                raise BusyError("任务执行中，无法发起审查，请等任务结束或先中断")
+        if not self._review_run_lock.acquire(blocking=False):
+            raise BusyError("已有审查正在进行，请等它结束")
+
+    def _review_entry(self, source: str, diff_sha: str) -> dict[str, Any]:
+        """取该源的缓存条目；diffSha 对不上就丢弃旧意见（文件变了结论必须重算）。"""
+        with self._lock:
+            entry = self._review_cache.get(source)
+            if entry is not None and entry.get("diffSha") != diff_sha:
+                self._review_cache.pop(source, None)
+                entry = None
+            if entry is None:
+                entry = {"diffSha": diff_sha, "rules": None, "model": None}
+                self._review_cache[source] = entry
+            return entry
+
+    def _review_prepare(
+        self, source: Any, paths: Any
+    ) -> tuple[str, str, list, dict[str, str]]:
+        """两个 POST 端点的公共准备：校验 → 取 diff → 收窄 → 读内容。"""
+        src = self._review_source(source)
+        wanted = self._review_paths(paths)
+        diff_text, available, reason = self._review_diff(src)
+        if not available:
+            raise ValueError(f"无法获取改动：{reason}")
+        files = parse_diff(diff_text)
+        if wanted:
+            allowed = {normalize_path(p) for p in wanted}
+            files = [item for item in files if normalize_path(item.path) in allowed]
+        return src, digest(diff_text), files, self._review_contents(files)
+
+    def review_state(self, source: Any = "session") -> dict[str, Any]:
+        """`GET /api/review`：只回缓存与当前 diff 指纹，不触发任何检查。"""
+        src = self._review_source(source)
+        diff_text, available, reason = self._review_diff(src)
+        diff_sha = digest(diff_text) if available else ""
+        files = parse_diff(diff_text) if available else []
+        entry = self._review_entry(src, diff_sha) if available else {}
+        return {
+            "enabled": True,
+            "source": src,
+            "available": available,
+            "reason": reason,
+            "diffSha": diff_sha,
+            "files": len(files),
+            "paths": [item.path for item in files],
+            "rules": entry.get("rules"),
+            "model": entry.get("model"),
+        }
+
+    def review_rules(self, source: Any = "session", paths: Any = None) -> dict[str, Any]:
+        """`POST /api/review/rules`：只跑确定性规则，不调模型。"""
+        self._review_begin()
+        started = time.perf_counter()
+        try:
+            src, diff_sha, files, contents = self._review_prepare(source, paths)
+            findings = run_rules(files, contents=contents)
+            ms = int((time.perf_counter() - started) * 1000)
+            payload = {
+                "diffSha": diff_sha,
+                "files": len(files),
+                "paths": [item.path for item in files],
+                "findings": [item.to_dict() for item in findings],
+                "ms": ms,
+            }
+            with self._lock:
+                self._review_entry(src, diff_sha)["rules"] = payload
+            self.agent.audit.record(
+                "review.run",
+                files=len(files),
+                issues=len(findings),
+                severity_high=sum(
+                    1 for item in findings if item.severity in ("critical", "major")
+                ),
+                ms=ms,
+            )
+            return {"source": src, **payload}
+        finally:
+            self._review_run_lock.release()
+
+    def review_model(self, source: Any = "session", paths: Any = None) -> dict[str, Any]:
+        """`POST /api/review/model`：规则 + 模型判断，归并出最终结论。
+
+        模型调用不带对话历史、不注册工具；调用失败时退回规则结论并标「需人工」。
+        意见只留本机，审计只记计数（ADR-006）。
+        """
+        self._review_begin()
+        started = time.perf_counter()
+        try:
+            src, diff_sha, files, contents = self._review_prepare(source, paths)
+            rule_findings = run_rules(files, contents=contents)
+            materials = build_materials(
+                files,
+                contents=contents,
+                max_files=max(1, int(self.agent.config.review_max_files)),
+            )
+            if files:
+                # 行号上限以「改动后文件」为准：有全文用全文行数，
+                # 没有全文就用 diff 覆盖到的最大行号。
+                line_limits: dict[str, int] = {}
+                for item in files:
+                    text = contents.get(item.path)
+                    if text is not None:
+                        line_limits[item.path] = len(text.splitlines())
+                    else:
+                        ends = [end for _start, end in item.hunks]
+                        ends.extend(line.line for line in item.added)
+                        line_limits[item.path] = max(ends, default=0)
+                messages = build_review_messages(materials, rule_findings)
+                try:
+                    response = self.agent.client.chat(messages, temperature=0.0)
+                    model = parse_model_output(
+                        response.content or "",
+                        allowed_paths=materials.reviewed_paths,
+                        line_limits=line_limits,
+                    )
+                except LLMError as exc:
+                    model = ModelReview(error=f"模型调用失败：{exc}")
+            else:
+                model = ModelReview(
+                    verdict="approve", confidence=1.0, summary="没有可审查的改动。"
+                )
+            verdict = reconcile_verdict(rule_findings, model, truncated=materials.truncated)
+            ms = int((time.perf_counter() - started) * 1000)
+            rules_payload = {
+                "diffSha": diff_sha,
+                "files": len(files),
+                "paths": [item.path for item in files],
+                "findings": [item.to_dict() for item in rule_findings],
+                "ms": ms,
+            }
+            model_payload = {
+                "diffSha": diff_sha,
+                **verdict.to_dict(),
+                "modelError": model.error,
+                "dropped": model.dropped,
+                "reviewedPaths": list(materials.reviewed_paths),
+                "ms": ms,
+            }
+            with self._lock:
+                entry = self._review_entry(src, diff_sha)
+                entry["rules"] = rules_payload
+                entry["model"] = model_payload
+            self.agent.audit.record(
+                "review.run",
+                files=len(materials.reviewed_paths),
+                issues=len(verdict.findings),
+                severity_high=sum(
+                    1 for item in verdict.findings if item.severity in ("critical", "major")
+                ),
+                ms=ms,
+            )
+            return {
+                "source": src,
+                "diffSha": diff_sha,
+                "rules": rules_payload,
+                "model": model_payload,
+            }
+        finally:
+            self._review_run_lock.release()
+
     # ------------------------------------------------------------------ 记忆（P2-15）
-    def list_memories(self) -> dict[str, Any]:
-        """`GET /api/memories`：当前用户级记忆库的只读视图。"""
+    def list_memories(self, scope: str | None = None) -> dict[str, Any]:
+        """`GET /api/memories`：当前用户级记忆库的只读视图。
+
+        ``scope``（M35-E4）非空时只回该作用域；作用域是隔离边界，
+        ``user`` 为用户手工维护、``agent`` 为模型经审批提议写入、
+        ``project`` 为当前工作区专属（按工作区路径短哈希隔离）。
+        """
         store = self.memory
         if store is None:
             return {"enabled": False, "count": 0, "maxItems": 0, "items": []}
+        wanted = str(scope or "").strip().lower() or None
+        items = store.list(scope=wanted)
         return {
             "enabled": True,
             "count": store.count(),
             "maxItems": store.max_items,
-            "items": [record.to_dict() for record in store.list()],
+            "scopes": ["user", "agent", "project"],
+            "scope": wanted,
+            "items": [record.to_dict() for record in items],
         }
 
-    def add_memory(self, text: str, tags: Any = None) -> dict[str, Any]:
+    def add_memory(
+        self, text: str, tags: Any = None, scope: str = "user"
+    ) -> dict[str, Any]:
         """`POST /api/memories`：用户本人新增一条记忆。
 
         「用户本人动作」（ADR-011 同范式）：不走审批浮层、不写工作区源码，
         但记审计（只记 scope/长度/指纹，不记正文，ADR-006）。模型侧的写入
         必须走 `remember` 工具的审批闸门（Risk.REVIEW），两条路径分开。
+        ``scope="project"`` 表示只在当前工作区可见。
         """
         store = self.memory
         if store is None:
@@ -2781,22 +4073,363 @@ class Session:
             tags = [tags]
         if tags is not None and not isinstance(tags, list):
             raise ValueError("tags 必须是字符串数组")
-        record = store.add(text, tags=tags, scope="user", source_digest=digest(str(text)))
+        wanted = str(scope or "user").strip().lower()
+        record = store.add(
+            text, tags=tags, scope=wanted, source_digest=digest(str(text))
+        )
         self.agent.audit.record(
             "memory.add",
-            scope="user",
+            scope=record.scope,
             chars=len(record.text),
             digest=digest(record.text),
         )
         return {"ok": True, "item": record.to_dict(), "count": store.count()}
 
     def delete_memory(self, mem_id: int) -> dict[str, Any]:
-        """`POST /api/memories/delete`：用户本人删除一条记忆。"""
+        """`POST /api/memories/delete`：用户本人删除一条记忆。
+
+        「即时生效」：`store.remove()` 同步提交事务，下一次注入立即看不到它。
+        审计只记 id 与是否真的删掉（不记正文，ADR-006）。
+        """
         store = self.memory
         if store is None:
             raise ValueError("记忆功能未启用（VIBE_MEMORY=0）")
         removed = store.remove(int(mem_id))
+        self.agent.audit.record(
+            "memory.delete", id=int(mem_id), removed=bool(removed)
+        )
         return {"ok": True, "removed": removed, "count": store.count()}
+
+    def update_memory(
+        self,
+        mem_id: int,
+        *,
+        text: Any = None,
+        tags: Any = None,
+        scope: Any = None,
+    ) -> dict[str, Any]:
+        """`POST /api/memories/update`：用户本人编辑一条记忆（M35-E4）。
+
+        「用户本人动作」（ADR-011 同范式）：不走审批浮层、不写工作区源码；
+        作用域只接受 user/agent/project（由存储层校验）。审计只记元数据。
+        """
+        store = self.memory
+        if store is None:
+            raise ValueError("记忆功能未启用（VIBE_MEMORY=0）")
+        if tags is not None and isinstance(tags, str):
+            tags = [tags]
+        if tags is not None and not isinstance(tags, list):
+            raise ValueError("tags 必须是字符串数组")
+        record = store.update(int(mem_id), text=text, tags=tags, scope=scope)
+        if record is None:
+            return {"ok": False, "reason": "记忆不存在或已被删除", "count": store.count()}
+        self.agent.audit.record(
+            "memory.update",
+            id=record.id,
+            scope=record.scope,
+            chars=len(record.text),
+            digest=digest(record.text),
+        )
+        return {"ok": True, "item": record.to_dict(), "count": store.count()}
+
+    def memory_settings(self) -> dict[str, Any]:
+        """`GET /api/memories/settings`：三个开关的当前值（M35-E4 + Qoder 式面板）。
+
+        口径与其它设置一致：已落盘设置 > 配置默认；对应环境变量设过即锁死，
+        界面只能看到 `*EnvLocked:true`。
+        """
+        from .settings import load_settings
+
+        saved = load_settings()
+        cfg = self.agent.config
+
+        def _pick(key: str, env: str, default: bool) -> bool:
+            raw = (os.environ.get(env) or "").strip()
+            if raw:
+                return raw.lower() in ("1", "true", "yes", "on")
+            val = saved.get(key)
+            return default if val is None else bool(val)
+
+        return {
+            "enabled": self.memory is not None,
+            "autoWrite": _pick(
+                "memory_auto_write", "VIBE_MEMORY_AUTO_WRITE", cfg.memory_auto_write
+            ),
+            "globalEnabled": _pick(
+                "memory_global_enabled",
+                "VIBE_MEMORY_GLOBAL",
+                cfg.memory_global_enabled,
+            ),
+            "projectEnabled": _pick(
+                "memory_project_enabled",
+                "VIBE_MEMORY_PROJECT",
+                cfg.memory_project_enabled,
+            ),
+            "envLocked": bool(
+                (os.environ.get("VIBE_MEMORY_AUTO_WRITE") or "").strip()
+            ),
+            "globalEnvLocked": bool(
+                (os.environ.get("VIBE_MEMORY_GLOBAL") or "").strip()
+            ),
+            "projectEnvLocked": bool(
+                (os.environ.get("VIBE_MEMORY_PROJECT") or "").strip()
+            ),
+            "scopes": ["user", "agent", "project"],
+        }
+
+    def set_memory_settings(
+        self,
+        *,
+        auto_write: Any = None,
+        global_enabled: Any = None,
+        project_enabled: Any = None,
+    ) -> dict[str, Any]:
+        """`POST /api/memories/settings`：切换自动写入 / 全局记忆 / 项目记忆。
+
+        只改显式传入（非 None）的字段；每个开关由对应环境变量独立锁定。
+        自动写入只控制 `remember` 工具注册；项目记忆关 → `remember` 拒绝写入
+        且 project/agent 记忆不注入；全局记忆关 → user 记忆不注入。
+        界面手工增改删始终可用。
+        """
+        updates: dict[str, bool] = {}
+        for key, env, value in (
+            ("memory_auto_write", "VIBE_MEMORY_AUTO_WRITE", auto_write),
+            ("memory_global_enabled", "VIBE_MEMORY_GLOBAL", global_enabled),
+            ("memory_project_enabled", "VIBE_MEMORY_PROJECT", project_enabled),
+        ):
+            if value is None:
+                continue
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} 必须是布尔值")
+            if (os.environ.get(env) or "").strip():
+                raise ValueError(f"{key} 由环境变量 {env} 锁定，无法在界面修改")
+            updates[key] = value
+        if not updates:
+            raise ValueError("没有需要修改的设置项")
+        from .settings import save_settings
+
+        save_settings(updates)
+        self.agent.config = replace(self.agent.config, **updates)
+        # remember 门控读的是 ToolContext 快照 —— 热同步。
+        ctx = getattr(self.agent, "ctx", None)
+        if ctx is not None and "memory_project_enabled" in updates:
+            ctx.memory_project_enabled = updates["memory_project_enabled"]
+        self.agent.audit.record(
+            "memory.settings",
+            **{
+                {
+                    "memory_auto_write": "auto_write",
+                    "memory_global_enabled": "global_enabled",
+                    "memory_project_enabled": "project_enabled",
+                }[key]: value
+                for key, value in updates.items()
+            },
+        )
+        return {"ok": True, **self.memory_settings()}
+
+    def memory_overview(self) -> dict[str, Any]:
+        """`GET /api/memories/overview`：Qoder 式卡片概览（跨工作区只读聚合）。
+
+        返回 `{enabled, settings, global:{count,updatedAt},
+        projects:[{key,name,count,updatedAt}]}`。面板据此渲染
+        「全局记忆」一张卡 + 每个工作区一张「项目记忆」卡。
+        """
+        settings = self.memory_settings()
+        if self.memory is None:
+            return {
+                **settings,
+                "global": {"count": 0, "updatedAt": ""},
+                "projects": [],
+            }
+        summary = self.memory.group_summary()
+        return {**settings, **summary}
+
+    def memory_entries(self, project_key: str | None) -> dict[str, Any]:
+        """`GET /api/memories/entries`：展开卡片看条目（管理面，跨工作区）。
+
+        `project_key=None` → 全局记忆（scope='user'）；否则 → 该工作区的
+        project / agent 条目。与注入/search 的隔离口径不同：这里是给用户
+        管理用的，必须能看到所有项目的卡。
+        """
+        if self.memory is None:
+            raise ValueError("记忆功能未启用（VIBE_MEMORY=0）")
+        records = self.memory.admin_list(project_key)
+        return {
+            "project": "" if project_key is None else str(project_key),
+            "items": [record.to_dict() for record in records],
+        }
+
+    # ------------------------------------------------------- 对话固化为 Skill（M36-A）
+    def _skills_root(self):
+        """技能落点绝对路径（相对工作区，默认 `.vibe/skills`，与 loader 同一口径）。"""
+        from pathlib import Path
+
+        return Path(self.agent.config.workspace) / self.agent.config.skills_dir
+
+    def skill_draft(self) -> dict[str, Any]:
+        """`POST /api/skills/draft`：把当前会话整段蒸馏成 SKILL.md 草稿（不落盘）。
+
+        「用户本人动作」：不走审批浮层、不写工作区源码，只调一次模型做提炼。
+        审计只记轮数与长度指纹，正文不入审计（ADR-006）。
+        """
+        from ..skill.capture import build_distill_prompt, parse_skill_draft
+
+        messages = getattr(self.agent, "messages", None) or []
+        turns = [
+            f"{'用户' if m.get('role') == 'user' else '助手'}：{m.get('content')}"
+            for m in messages
+            if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+        ]
+        if not turns:
+            raise ValueError("当前会话没有可固化的内容")
+        client = getattr(self.agent, "client", None)
+        if client is None:
+            raise ValueError("模型客户端未就绪，无法生成 Skill 草稿")
+        transcript = "\n\n".join(turns)
+        prompt = build_distill_prompt(transcript)
+        response = client.chat(
+            [{"role": "user", "content": prompt}], temperature=0.0
+        )
+        draft = parse_skill_draft(clean_completion_text(response.content or ""))
+        if not draft["body"]:
+            raise ValueError("模型未能生成可用的技能正文，请重试或手动编辑")
+        self.agent.audit.record(
+            "skill.draft", turns=len(turns), chars=len(transcript),
+            digest=digest(draft["body"]),
+        )
+        return {"ok": True, "draft": draft}
+
+    def skill_save(
+        self, name: str, description: str, body: str, *, overwrite: bool = False
+    ) -> dict[str, Any]:
+        """`POST /api/skills/save`：把编辑定稿的 SKILL.md 写入技能目录。
+
+        只写文件，**不改 `skills_enabled`**（启用与否交给用户在设置里开关）。
+        """
+        from ..skill.capture import save_skill_file
+
+        item = save_skill_file(
+            self._skills_root(), name, description, body, overwrite=bool(overwrite)
+        )
+        self.agent.audit.record(
+            "skill.save", name=item["name"], slug=item["slug"],
+            bytes=item["bytes"], digest=digest(str(body)),
+        )
+        return {"ok": True, "item": item}
+
+    def skill_list(self) -> dict[str, Any]:
+        """`GET /api/skills`：列出技能目录下的 SKILL.md（独立于启用态，便于管理）。"""
+        from ..skill.capture import list_skill_files
+
+        cfg = self.agent.config
+        return {
+            "skills": list_skill_files(self._skills_root()),
+            "skillsEnabled": bool(cfg.skills_enabled),
+            "dir": str(cfg.skills_dir),
+        }
+
+    def skill_delete(self, name: str) -> dict[str, Any]:
+        """`POST /api/skills/delete`：按名删除一个已固化技能。"""
+        from ..skill.capture import delete_skill_file
+
+        removed = delete_skill_file(self._skills_root(), str(name or ""))
+        self.agent.audit.record("skill.delete", name=str(name or ""), removed=bool(removed))
+        return {"ok": True, "removed": bool(removed)}
+
+    def reload_skills(self) -> None:
+        """按当前配置重扫技能目录，热更新 `agent.skills`（启用开关切换后调用）。
+
+        与 `_load_skills` 同一纪律：`skills_enabled=False` 时返回空，提示词逐字节不变。
+        """
+        from ..loop import Agent
+
+        self.agent.skills, self.agent._skill_warnings = Agent._load_skills(
+            self.agent.config
+        )
+
+    # ------------------------------------------------------- 办公生态连接器（M35-F）
+    def connector_state(self) -> dict[str, Any]:
+        """连接器只读状态：是否启用、是否已配置、webhook 主机名。
+
+        **绝不回全 URL** —— webhook 里带着机器人 token，回显等于把密钥送到
+        每一个能看到设置面板的地方。主机名足够让用户确认「配的是哪家」。
+        """
+        cfg = self.agent.config
+        if not cfg.connector_enabled:
+            return {"enabled": False, "webhookSet": False, "webhookHost": ""}
+        from .settings import (
+            effective_connector_provider,
+            effective_connector_webhook,
+            load_settings,
+        )
+
+        settings = load_settings()
+        webhook = effective_connector_webhook(settings)
+        from ..connector import webhook_host
+
+        return {
+            "enabled": True,
+            "webhookSet": bool(webhook),
+            "webhookHost": webhook_host(webhook) if webhook else "",
+            "provider": effective_connector_provider(settings),
+            # 环境变量优先级最高；界面据此置灰，写入由 server 返回 400。
+            "providerLocked": bool(
+                str(os.environ.get("VIBE_CONNECTOR_PROVIDER") or "").strip()
+            ),
+        }
+
+    def connector_notify(
+        self,
+        kind: str,
+        title: str,
+        link: str = "",
+        fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """发一条通知（M35-F）。失败绝不抛穿，也绝不影响主流程。
+
+        门控关 → 不 import 发送层、不发网络请求；未配置 webhook → 同样零外联。
+        审计只记 kind / ok / reason / chars / host digest，不记 URL 原文与正文。
+        """
+        cfg = self.agent.config
+        if not cfg.connector_enabled:
+            return {"ok": False, "disabled": True}
+        from .settings import (
+            effective_connector_provider,
+            effective_connector_webhook,
+            load_settings,
+        )
+
+        settings = load_settings()
+        webhook = effective_connector_webhook(settings)
+        if not webhook:
+            return {"ok": False, "configured": False}
+        provider = effective_connector_provider(settings)
+        from ..connector import build_text, send_text, webhook_host
+
+        try:
+            text = build_text(
+                kind, title, link, fields, max_chars=cfg.connector_max_chars
+            )
+        except ValueError:
+            return {"ok": False, "reason": "bad-kind"}
+        ok, reason = send_text(
+            webhook, text, timeout=cfg.connector_timeout, provider=provider
+        )
+        self.agent.audit.record(
+            "connector.notify",
+            kind=str(kind),
+            ok=bool(ok),
+            reason=str(reason),
+            chars=len(text),
+            host=digest(webhook_host(webhook)),
+        )
+        return {"ok": bool(ok), "reason": str(reason)}
+
+    def connector_test(self) -> dict[str, Any]:
+        """`POST /api/connector/test`：发一条测试通知。门控由调用方先行判定。"""
+        return self.connector_notify(
+            "test", "连接器测试通知", fields={"status": "ok"}
+        )
 
     # ------------------------------------------------------------------ 计划（P2-12）
     def plan_toggle(self, step_id: str, status: str) -> dict[str, Any]:
@@ -2825,21 +4458,26 @@ class Session:
             steps_count=len(snapshot["steps"]),
             revision=snapshot["revision"],
         )
-        self.bus.publish(
-            P.event(
-                P.RUN_PLAN,
-                runId=self.run_id,
-                steps=snapshot["steps"],
-                revision=snapshot["revision"],
-            )
-        )
-        return {
+        spec = self._spec_plan_summary()
+        payload = {
+            "runId": self.run_id,
+            "steps": snapshot["steps"],
+            "revision": snapshot["revision"],
+        }
+        # 只有开启且存在已确认 spec 时才出现这个键：关闭态 payload 逐字节不变。
+        if spec is not None:
+            payload["spec"] = spec
+        self.bus.publish(P.event(P.RUN_PLAN, **payload))
+        result = {
             "ok": True,
             "id": step_id,
             "status": status,
             "steps": snapshot["steps"],
             "revision": snapshot["revision"],
         }
+        if spec is not None:
+            result["spec"] = spec
+        return result
 
     # ------------------------------------------------------------------ 测试树（K/P2-14）
     def tests_tree(self, refresh: bool = False) -> dict[str, Any]:
@@ -3326,6 +4964,296 @@ class Session:
         self.agent.audit.record("git.branch", name=text, action=act)
         return result
 
+    # ---------------------------------------------------------- Git 只读：冲突 / 历史 / 详情（M21）
+    def git_conflict_detail(self, path: str) -> dict[str, Any]:
+        """读一个冲突文件的三方内容与块结构。只读，不写审计、不落盘。"""
+        text = str(path or "").strip()
+        if not text:
+            raise ValueError("path 不能为空")
+        paths = self.agent.paths
+        rel = paths.relative(paths.check_read(text))
+        root = self._git_root()
+        if rel not in gitinfo.unmerged(root):
+            raise ValueError(f"{rel} 当前不在冲突状态")
+        return gitinfo.conflict_detail(
+            root, rel, max_chars=self.agent.config.git_conflict_chars
+        )
+
+    def git_history(
+        self,
+        limit: Any = None,
+        skip: Any = 0,
+        path: Any = None,
+        ref: Any = "HEAD",
+    ) -> dict[str, Any]:
+        """提交列表。只读；limit 默认取 config，并夹在 1..500。"""
+        try:
+            size = (
+                int(limit)
+                if limit not in (None, "")
+                else self.agent.config.git_history_limit
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit 必须是整数") from exc
+        try:
+            start = int(skip or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("skip 必须是整数") from exc
+        if start < 0:
+            raise ValueError("skip 不能为负数")
+
+        rel: str | None = None
+        if path not in (None, ""):
+            paths = self.agent.paths
+            rel = paths.relative(paths.check_read(str(path)))
+        revision = str(ref or "HEAD").strip() or "HEAD"
+        if not gitinfo.valid_revision(revision):
+            raise ValueError(f"修订号非法：{revision!r}")
+        return gitinfo.history(
+            self._git_root(), limit=size, skip=start, path=rel, ref=revision
+        )
+
+    def git_show(self, ref: Any) -> dict[str, Any]:
+        """单次提交详情。只读；补丁按 config.git_commit_chars 截断。"""
+        revision = str(ref or "").strip() or "HEAD"
+        if not gitinfo.valid_revision(revision):
+            raise ValueError(f"修订号非法：{revision!r}")
+        return gitinfo.show(
+            self._git_root(), revision, max_chars=self.agent.config.git_commit_chars
+        )
+
+    # ---------------------------------------------------------- Git 只读：历史深挖（M22）
+    def git_blame(self, path: Any, ref: Any = "HEAD") -> dict[str, Any]:
+        """整文件逐行归属。只读；输出按 config.git_blame_chars 截断。"""
+        text = str(path or "").strip()
+        if not text:
+            raise ValueError("path 不能为空")
+        paths = self.agent.paths
+        rel = paths.relative(paths.check_read(text))
+        revision = str(ref or "HEAD").strip() or "HEAD"
+        if not gitinfo.valid_revision(revision):
+            raise ValueError(f"修订号非法：{revision!r}")
+        return gitinfo.blame(
+            self._git_root(),
+            rel,
+            ref=revision,
+            max_chars=self.agent.config.git_blame_chars,
+        )
+
+    def git_file_history(
+        self,
+        path: Any,
+        limit: Any = None,
+        skip: Any = 0,
+        ref: Any = "HEAD",
+    ) -> dict[str, Any]:
+        """单文件提交历史（追改名）。只读；limit 默认取 config，并夹在 1..500。"""
+        text = str(path or "").strip()
+        if not text:
+            raise ValueError("path 不能为空")
+        paths = self.agent.paths
+        rel = paths.relative(paths.check_read(text))
+        try:
+            size = (
+                int(limit)
+                if limit not in (None, "")
+                else self.agent.config.git_history_limit
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit 必须是整数") from exc
+        try:
+            start = int(skip or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("skip 必须是整数") from exc
+        if start < 0:
+            raise ValueError("skip 不能为负数")
+        revision = str(ref or "HEAD").strip() or "HEAD"
+        if not gitinfo.valid_revision(revision):
+            raise ValueError(f"修订号非法：{revision!r}")
+        return gitinfo.file_history(
+            self._git_root(), rel, limit=size, skip=start, ref=revision
+        )
+
+    def git_compare(self, base: Any, head: Any) -> dict[str, Any]:
+        """任意两个修订之间的差异。只读；补丁按 config.git_compare_chars 截断。"""
+        base_ref = str(base or "").strip()
+        head_ref = str(head or "").strip()
+        if not base_ref or not head_ref:
+            raise ValueError("base 与 head 都不能为空")
+        for label, ref in (("base", base_ref), ("head", head_ref)):
+            if not gitinfo.valid_revision(ref):
+                raise ValueError(f"{label} 修订号非法：{ref!r}")
+        return gitinfo.compare(
+            self._git_root(),
+            base_ref,
+            head_ref,
+            max_chars=self.agent.config.git_compare_chars,
+        )
+
+    def git_graph(self, limit: Any = None, ref: Any = "HEAD") -> dict[str, Any]:
+        """分支拓扑文本图。只读；limit 默认取 config，并夹在 1..500。"""
+        try:
+            size = (
+                int(limit)
+                if limit not in (None, "")
+                else self.agent.config.git_history_limit
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit 必须是整数") from exc
+        revision = str(ref or "HEAD").strip() or "HEAD"
+        if not gitinfo.valid_revision(revision):
+            raise ValueError(f"修订号非法：{revision!r}")
+        return gitinfo.graph(self._git_root(), limit=size, ref=revision)
+
+    def _git_conflict_abs(self, path: Any) -> tuple[str, Path]:
+        """冲突写路径的统一前置：写校验 + 必须仍在冲突清单里。"""
+        text = str(path or "").strip()
+        if not text:
+            raise ValueError("path 不能为空")
+        paths = self.agent.paths
+        abs_path = paths.check_write(text)
+        rel = paths.relative(abs_path)
+        if rel not in gitinfo.unmerged(self._git_root()):
+            raise ValueError(f"{rel} 当前不在冲突状态")
+        return rel, abs_path
+
+    def git_conflict_resolve(self, path: Any, choices: Any) -> dict[str, Any]:
+        """逐块重组冲突并暂存。
+
+        安全边界（ADR-050）：只处理冲突文件；服务端重新读取工作区标记后重组，
+        **绝不接收前端回传的正文**；覆盖前由事务快照落检查点，失败可回滚。
+        """
+        self._git_guard_idle("解决冲突")
+        rel, abs_path = self._git_conflict_abs(path)
+        root = self._git_root()
+        detail = gitinfo.conflict_detail(
+            root, rel, max_chars=self.agent.config.git_conflict_chars
+        )
+        if not detail.get("available"):
+            return detail
+        if not detail.get("solvable"):
+            raise ValueError(detail.get("reason") or "该冲突无法自动解决")
+
+        try:
+            with abs_path.open("r", encoding="utf-8", newline="") as handle:
+                original = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"读取冲突文件失败：{exc}") from exc
+
+        resolved = gitinfo.resolve_conflict_text(original, choices)
+        if not resolved.get("ok"):
+            raise ValueError(resolved.get("reason") or "冲突重组失败")
+        # EditTransaction 的正文域统一用 \n（TextDoc.load 会把 CRLF 归一化，
+        # render() 再按原文件风格还原）。这里必须先把重组结果归一到 \n，
+        # 否则 Windows 的 CRLF 会被 render 再替换一次，落成 \r\r\n。
+        new_text = str(resolved.get("text") or "")
+        new_text = new_text.replace("\r\n", "\n").replace("\r", "\n")
+        counts = resolved.get("counts") or {}
+        block_total = int(resolved.get("blocks") or 0)
+        path_digest = self._git_paths_digest([rel])
+
+        checkpoint_id = ""
+        txn = EditTransaction(paths=self.agent.paths, snapshot=self.agent.ctx.snapshot_before)
+        txn.add_overwrite(abs_path, new_text, overwrite=True)
+        try:
+            report = txn.commit()
+        except TransactionError as exc:
+            self.agent.audit.record(
+                "git.conflict.resolve",
+                path_digest=path_digest,
+                blocks=block_total,
+                ours=int(counts.get("ours") or 0),
+                theirs=int(counts.get("theirs") or 0),
+                both=int(counts.get("both") or 0),
+                checkpoint_id="",
+                ok=False,
+            )
+            raise ValueError(f"写入冲突文件失败：{exc}") from exc
+
+        info = self.agent.checkpoints.commit(prompt_digest=path_digest)
+        checkpoint_id = info.id if info is not None else ""
+        for plan in report.changed:
+            if plan.rel_path != rel:
+                continue
+            self.agent.ctx.record_change(
+                path=plan.rel_path, diff=plan.diff, added=plan.added, removed=plan.removed
+            )
+
+        staged = gitinfo.stage(root, [rel])
+        ok = bool(staged.get("ok"))
+        self.agent.audit.record(
+            "git.conflict.resolve",
+            path_digest=path_digest,
+            blocks=block_total,
+            ours=int(counts.get("ours") or 0),
+            theirs=int(counts.get("theirs") or 0),
+            both=int(counts.get("both") or 0),
+            checkpoint_id=checkpoint_id,
+            ok=ok,
+        )
+        if not ok:
+            return {
+                "available": True,
+                "ok": False,
+                "reason": f"文件已写入，但暂存失败：{staged.get('reason') or '未知原因'}",
+                "checkpointId": checkpoint_id,
+                "blocks": block_total,
+                "counts": counts,
+            }
+
+        note = (
+            f"已解决 {rel} 的 {block_total} 处冲突并暂存"
+            f"（检查点 {checkpoint_id or '无'}，可回滚）"
+        )
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {
+            "available": True,
+            "ok": True,
+            "checkpointId": checkpoint_id,
+            "blocks": block_total,
+            "counts": counts,
+        }
+
+    def git_conflict_stage(self, path: Any) -> dict[str, Any]:
+        """手动解决后「标记已解决」：仍有冲突标记就拒绝，不替用户猜着删。"""
+        self._git_guard_idle("标记已解决")
+        rel, abs_path = self._git_conflict_abs(path)
+        try:
+            with abs_path.open("r", encoding="utf-8", newline="") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"读取冲突文件失败：{exc}") from exc
+
+        markers = gitinfo.markers_left(text)
+        path_digest = self._git_paths_digest([rel])
+        if markers:
+            self.agent.audit.record(
+                "git.conflict.stage",
+                path_digest=path_digest,
+                markers=markers,
+                ok=False,
+            )
+            return {
+                "available": True,
+                "ok": False,
+                "reason": f"文件里还有 {markers} 处冲突标记，请先解决后再标记",
+                "markers": markers,
+            }
+
+        result = gitinfo.stage(self._git_root(), [rel])
+        self.agent.audit.record(
+            "git.conflict.stage",
+            path_digest=path_digest,
+            markers=0,
+            ok=bool(result.get("ok")),
+        )
+        if result.get("ok"):
+            note = f"已标记 {rel} 为已解决并暂存"
+            self._record_notice(note)
+            self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {**result, "markers": 0}
+
     # ------------------------------------------------------------------ 编辑面（D）
     def _ensure_write_enabled(self) -> None:
         if not self.agent.config.allow_write:
@@ -3337,6 +5265,7 @@ class Session:
         prefix: str,
         suffix: str = "",
         max_tokens: int | None = None,
+        block: bool = False,
     ) -> dict[str, Any]:
         """内联补全（D5）：直接调模型，**不进 Agent 循环、不动消息历史、不写盘**。
 
@@ -3354,6 +5283,10 @@ class Session:
           `VIBE_COMPLETION_MAX_TOKENS` 因此真正生效。
         - **请求去重缓存**：相同（路径 + 截断后上下文 + 上限 + FIM 开关）在 TTL 内
           直接复用，不重复调模型；缓存只在内存、随会话消亡，绝不落盘。
+
+        ``block`` 只在 ``completion_enhanced`` 开启时生效（M35-E1）：走 chat 提示
+        让模型续写最多 ``completion_block_lines`` 行；关闭时该参数被忽略，
+        请求与返回值与改造前完全一致。
         """
         cfg = self.agent.config
         paths = self.agent.paths
@@ -3371,23 +5304,46 @@ class Session:
             suffix_chars=cfg.completion_suffix_chars,
         )
         limit = max_tokens if (max_tokens and max_tokens > 0) else cfg.completion_max_tokens
+        enhance_block = bool(block) and cfg.completion_enhanced
+        block_lines = cfg.completion_block_lines if enhance_block else 0
 
-        key = _completion_cache_key(rel, prefix, suffix, limit, cfg.fim_enabled)
+        key = _completion_cache_key(
+            rel,
+            prefix,
+            suffix,
+            limit,
+            cfg.fim_enabled,
+            mode=f"block:{block_lines}" if enhance_block else "",
+        )
         cached = self._completion_cache_get(key)
         if cached is not None:
             return cached
 
         client = self.agent.client
-        complete_fn = getattr(client, "complete", None)
-        if callable(complete_fn):
-            text, backend = complete_fn(prefix, suffix, limit, fim=cfg.fim_enabled)
-        else:
-            # 客户端没有 complete（治理网关等）：退化为一次 chat，行为一致
+        if enhance_block:
+            # 块补全固定走 chat 提示：FIM 端点没有「多行续写」这种指令形态。
             response = client.chat(
-                [{"role": "user", "content": build_completion_prompt(prefix, suffix)}],
+                [
+                    {
+                        "role": "user",
+                        "content": build_completion_prompt(prefix, suffix, block_lines),
+                    }
+                ],
                 temperature=0.0,
             )
             text, backend = clean_completion_text(response.content or ""), "chat"
+            text = _clip_completion_lines(text, block_lines)
+        else:
+            complete_fn = getattr(client, "complete", None)
+            if callable(complete_fn):
+                text, backend = complete_fn(prefix, suffix, limit, fim=cfg.fim_enabled)
+            else:
+                # 客户端没有 complete（治理网关等）：退化为一次 chat，行为一致
+                response = client.chat(
+                    [{"role": "user", "content": build_completion_prompt(prefix, suffix)}],
+                    temperature=0.0,
+                )
+                text, backend = clean_completion_text(response.content or ""), "chat"
 
         self.agent.audit.record(
             "edit.complete",
@@ -3406,6 +5362,9 @@ class Session:
             "truncated": truncated,
             "cached": False,
         }
+        if enhance_block:
+            payload["mode"] = "block"
+            payload["lines"] = (text.count("\n") + 1) if text else 0
         self._completion_cache_put(key, payload)
         return payload
 
@@ -3634,6 +5593,576 @@ class Session:
             "notice": note,
         }
 
+    # ------------------------------------------------------------ 资源管理器文件操作
+    def fs_create(self, path: str, kind: str = "file") -> dict[str, Any]:
+        """新建文件 / 文件夹（用户本人动作，ADR-011）：检查点 + 审计。
+
+        `path` 是工作区相对路径。父目录必须已经存在 —— 不在界面背后替用户
+        递归造一整串目录，免得一个手滑多出一层不该有的目录。
+        """
+        with self._lock:
+            if self._state != P.STATE_IDLE:
+                raise BusyError("任务执行中，无法新建，请等任务结束或先中断")
+        raw = str(path or "").strip()
+        if not raw:
+            raise ValueError("path 不能为空")
+        kind = "dir" if str(kind).strip().lower() in ("dir", "folder", "directory") else "file"
+        paths = self.agent.paths
+        self._ensure_write_enabled()
+        abs_path = paths.check_write(raw)
+        rel = paths.relative(abs_path)
+        if abs_path.exists():
+            raise ValueError(f"{rel} 已存在")
+        if not abs_path.parent.is_dir():
+            raise ValueError(f"{rel} 的上级目录不存在")
+
+        self.agent.checkpoints.begin()
+        # 先快照（此时文件还不存在，existed=False），回滚才能把新建的删掉。
+        self.agent.ctx.snapshot_before(abs_path, rel)
+        if kind == "dir":
+            abs_path.mkdir()
+        else:
+            with abs_path.open("x", encoding="utf-8"):
+                pass
+        info = self.agent.checkpoints.commit(prompt_digest=f"fs.create:{rel}")
+        checkpoint_id = info.id if info is not None else ""
+        if kind == "file":
+            self.agent.ctx.record_change(
+                path=rel, diff="", added=0, removed=0, created=True
+            )
+        self.agent.audit.record("fs.create", path=rel, kind=kind)
+        note = f"已新建{'文件夹' if kind == 'dir' else '文件'} {rel}"
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {"ok": True, "path": rel, "kind": kind, "checkpointId": checkpoint_id}
+
+    def fs_delete(self, path: str) -> dict[str, Any]:
+        """删除文件 / 文件夹（文件夹递归）：**先快照再删**，回滚能拿回内容。
+
+        先收集并校验子树里每个文件（`check_write` 会拦下逃逸符号链接和敏感
+        文件），任何一个被拒都整体放弃 —— 不做「删一半」的破坏性动作。
+        """
+        with self._lock:
+            if self._state != P.STATE_IDLE:
+                raise BusyError("任务执行中，无法删除，请等任务结束或先中断")
+        raw = str(path or "").strip()
+        if not raw:
+            raise ValueError("不能删除工作区根目录")
+        paths = self.agent.paths
+        self._ensure_write_enabled()
+        abs_path = paths.check_write(raw)
+        if abs_path == paths.root.resolve():
+            raise ValueError("不能删除工作区根目录")
+        if not abs_path.exists():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在")
+        rel = paths.relative(abs_path)
+        is_dir = abs_path.is_dir()
+
+        def _removal(file_abs: Path) -> tuple[str, int]:
+            """删除前把正文压成一段「全删」diff；读不了就只记 0 行。"""
+            try:
+                text = file_abs.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return "", 0
+            lines = text.splitlines()
+            if len(text) > 200_000:
+                return "", len(lines)
+            return "\n".join("-" + line for line in lines), len(lines)
+
+        targets: list[tuple[Path, str, str, int]] = []
+        if is_dir:
+            for child in sorted(abs_path.rglob("*")):
+                if not child.is_file():
+                    continue
+                child_abs = paths.check_write(child)
+                child_rel = paths.relative(child_abs)
+                diff, removed = _removal(child_abs)
+                targets.append((child_abs, child_rel, diff, removed))
+        else:
+            diff, removed = _removal(abs_path)
+            targets.append((abs_path, rel, diff, removed))
+
+        self.agent.checkpoints.begin()
+        for file_abs, file_rel, _diff, _removed in targets:
+            self.agent.ctx.snapshot_before(file_abs, file_rel)
+        if is_dir:
+            shutil.rmtree(abs_path)
+        else:
+            abs_path.unlink()
+        info = self.agent.checkpoints.commit(prompt_digest=f"fs.delete:{rel}")
+        checkpoint_id = info.id if info is not None else ""
+        for _file_abs, file_rel, diff, removed in targets:
+            if diff or removed:
+                self.agent.ctx.record_change(
+                    path=file_rel, diff=diff, added=0, removed=removed
+                )
+        self.agent.audit.record(
+            "fs.delete", path=rel, kind="dir" if is_dir else "file", recursive=is_dir
+        )
+        note = (
+            f"已删除{'文件夹' if is_dir else '文件'} {rel}"
+            f"（检查点 {checkpoint_id or '无'}，可回滚）"
+        )
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {
+            "ok": True,
+            "path": rel,
+            "kind": "dir" if is_dir else "file",
+            "files": len(targets),
+            "checkpointId": checkpoint_id,
+        }
+
+    # ------------------------------------------------------------------ 全局搜索替换（M23）
+    # 搜索与预览只读、不写审计；应用是「用户本人动作」（ADR-011），
+    # 服务端重读工作区重算（ADR-052），一次事务 + 一个检查点落盘。
+    def search_text(
+        self,
+        query: Any,
+        glob: Any = "",
+        regex: Any = False,
+        case_sensitive: Any = False,
+        context: Any = 2,
+        limit: Any = None,
+    ) -> dict[str, Any]:
+        """`GET /api/search`：跨文件检索，结果按文件分组。只读。"""
+        cfg = self.agent.config
+        try:
+            size = int(limit) if limit not in (None, "") else cfg.search_max_results
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit 必须是整数") from exc
+        size = max(1, min(size, 2_000))
+        try:
+            context_lines = (
+                int(context) if context not in (None, "") else cfg.search_context_lines
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("context 必须是整数") from exc
+        context_lines = max(0, min(context_lines, 5))
+        if self._is_remote_workspace():
+            # 远端工作区：同一端点透明换臂（ADR-053）。界面不判断本机/远端。
+            from ..remote.search import search_workspace
+
+            result = search_workspace(
+                self.remote_sessions().require_workspace(),
+                str(query or ""),
+                glob=str(glob or ""),
+                regex=bool(regex),
+                case_sensitive=bool(case_sensitive),
+                context_lines=context_lines,
+                max_results=size,
+            )
+        else:
+            result = search_core.search_text(
+                self.agent.paths.root_resolved,
+                str(query or ""),
+                glob=str(glob or ""),
+                regex=bool(regex),
+                case_sensitive=bool(case_sensitive),
+                context_lines=context_lines,
+                max_results=size,
+            )
+        if not result.get("ok"):
+            raise ValueError(result.get("reason") or "搜索失败")
+        return result
+
+    def _search_files(self, files: Any) -> list[str]:
+        """校验替换文件清单：非空、去重、不超上限。
+
+        远端工作区必须用**远端的 guard** 校验：本机 `paths` 指向的是锚点目录，
+        拿它校验会让 `../` 在锚点里「合法通过」，与远端根毫无关系。
+        """
+        if not isinstance(files, list):
+            raise ValueError("files 必须是数组")
+        remote = self._is_remote_workspace()
+        workspace = self.remote_sessions().require_workspace() if remote else None
+        rels: list[str] = []
+        seen: set[str] = set()
+        for raw in files:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            if remote and workspace is not None:
+                rel = workspace.guard.relative(workspace.guard.check_write(text))
+            else:
+                rel = self.agent.paths.relative(self.agent.paths.check_write(text))
+            if rel in seen:
+                continue
+            seen.add(rel)
+            rels.append(rel)
+        if not rels:
+            raise ValueError("files 不能为空")
+        limit = int(self.agent.config.replace_max_files)
+        if len(rels) > limit:
+            raise ValueError(
+                f"一次最多替换 {limit} 个文件（收到 {len(rels)} 个），请缩小范围后重试"
+            )
+        return rels
+
+    def search_replace_preview(
+        self,
+        query: Any,
+        replacement: Any,
+        files: Any,
+        regex: Any = False,
+        case_sensitive: Any = False,
+    ) -> dict[str, Any]:
+        """`POST /api/search/replace/preview`：逐文件算 diff，**不落盘**。"""
+        rels = self._search_files(files)
+        previews: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        total_hits = 0
+        if self._is_remote_workspace():
+            from ..remote.search import plan_remote_replace
+
+            workspace = self.remote_sessions().require_workspace()
+            for rel in rels:
+                plan = plan_remote_replace(
+                    workspace,
+                    rel,
+                    str(query or ""),
+                    str(replacement or ""),
+                    regex=bool(regex),
+                    case_sensitive=bool(case_sensitive),
+                )
+                if not plan.get("ok"):
+                    errors.append(
+                        {
+                            "path": rel,
+                            "reason": str(plan.get("reason") or "替换预检失败"),
+                        }
+                    )
+                    continue
+                total_hits += int(plan["hits"])
+                previews.append(
+                    {
+                        "path": rel,
+                        "hits": int(plan["hits"]),
+                        "expectedHits": int(plan["hits"]),
+                        "added": int(plan["added"]),
+                        "removed": int(plan["removed"]),
+                        "diff": str(plan["diff"]),
+                    }
+                )
+            return {
+                "ok": not errors,
+                "files": previews,
+                "totalHits": total_hits,
+                "errors": errors,
+                "connection": workspace.conn.name,
+            }
+        root = self.agent.paths.root_resolved
+        for rel in rels:
+            plan = search_core.plan_replace(
+                root,
+                rel,
+                str(query or ""),
+                str(replacement or ""),
+                regex=bool(regex),
+                case_sensitive=bool(case_sensitive),
+            )
+            if not plan.get("ok"):
+                errors.append({"path": rel, "reason": str(plan.get("reason") or "替换预检失败")})
+                continue
+            total_hits += int(plan["hits"])
+            previews.append(
+                {
+                    "path": rel,
+                    "hits": int(plan["hits"]),
+                    "expectedHits": int(plan["hits"]),
+                    "added": int(plan["added"]),
+                    "removed": int(plan["removed"]),
+                    "diff": str(plan["diff"]),
+                }
+            )
+        return {
+            "ok": not errors,
+            "files": previews,
+            "totalHits": total_hits,
+            "errors": errors,
+        }
+
+    def search_replace_apply(
+        self,
+        query: Any,
+        replacement: Any,
+        files: Any,
+        expected_hits: Any,
+        regex: Any = False,
+        case_sensitive: Any = False,
+    ) -> dict[str, Any]:
+        """`POST /api/search/replace`：重算并核对命中数，单事务落盘。"""
+        with self._lock:
+            if self._state != P.STATE_IDLE:
+                raise BusyError("任务执行中，无法批量替换，请等任务结束或先中断")
+        self._ensure_write_enabled()
+        if not isinstance(expected_hits, Mapping):
+            raise ValueError("expectedHits 必须是对象：{相对路径: 命中数}")
+        rels = self._search_files(files)
+        if self._is_remote_workspace():
+            return self._remote_search_replace_apply(
+                query,
+                replacement,
+                rels,
+                expected_hits,
+                bool(regex),
+                bool(case_sensitive),
+            )
+        root = self.agent.paths.root_resolved
+        paths = self.agent.paths
+
+        prepared: list[tuple[str, Path, dict[str, Any]]] = []
+        for rel in rels:
+            raw_expected = expected_hits.get(rel)
+            if raw_expected is None:
+                raise ValueError(f"缺少 {rel} 的期望命中数，请重新预览")
+            try:
+                expected = int(raw_expected)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{rel} 的期望命中数必须是整数") from exc
+            abs_path = paths.check_write(rel)
+            plan = search_core.plan_replace(
+                root,
+                rel,
+                str(query or ""),
+                str(replacement or ""),
+                regex=bool(regex),
+                case_sensitive=bool(case_sensitive),
+            )
+            if not plan.get("ok"):
+                raise ValueError(f"{rel}：{plan.get('reason') or '替换预检失败'}")
+            if int(plan["hits"]) != expected:
+                raise StaleFileError(
+                    f"{rel} 命中数与预览不一致（预览 {expected}，当前 {plan['hits']}），"
+                    "文件可能已被改动，请重新搜索后再替换"
+                )
+            prepared.append((rel, abs_path, plan))
+
+        hits_by_rel = {rel: int(plan["hits"]) for rel, _abs, plan in prepared}
+        txn = EditTransaction(
+            paths=paths,
+            snapshot=self.agent.ctx.snapshot_before,
+            max_files=int(self.agent.config.replace_max_files),
+        )
+        for _rel, abs_path, plan in prepared:
+            txn.add_overwrite(abs_path, str(plan["newText"]), overwrite=True)
+        try:
+            report = txn.commit()
+        except TransactionError as exc:
+            raise ValueError(f"批量替换失败：{exc}") from exc
+
+        info = self.agent.checkpoints.commit(
+            prompt_digest=self._git_paths_digest([rel for rel, _abs, _plan in prepared])
+        )
+        checkpoint_id = info.id if info is not None else ""
+
+        files_out: list[dict[str, Any]] = []
+        added_total = removed_total = 0
+        for plan in report.changed:
+            self.agent.ctx.record_change(
+                path=plan.rel_path, diff=plan.diff, added=plan.added, removed=plan.removed
+            )
+            self.agent.audit.record(
+                "edit.save",
+                path=plan.rel_path,
+                strategy="replace",
+                hits=hits_by_rel.get(plan.rel_path, 0),
+                added=plan.added,
+                removed=plan.removed,
+                chars=len(plan.new_text),
+            )
+            files_out.append(
+                {
+                    "path": plan.rel_path,
+                    "hits": hits_by_rel.get(plan.rel_path, 0),
+                    "added": plan.added,
+                    "removed": plan.removed,
+                }
+            )
+            added_total += plan.added
+            removed_total += plan.removed
+
+        note = f"已批量替换 {len(files_out)} 个文件（+{added_total}/-{removed_total}）"
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {
+            "ok": True,
+            "changed": len(files_out),
+            "files": files_out,
+            "checkpointId": checkpoint_id,
+            "added": added_total,
+            "removed": removed_total,
+            "notice": note,
+        }
+
+    def _remote_search_replace_apply(
+        self,
+        query: Any,
+        replacement: Any,
+        rels: list[str],
+        expected_hits: Mapping[Any, Any],
+        regex: bool,
+        case_sensitive: bool,
+    ) -> dict[str, Any]:
+        """远端批量替换：全量预检 → 逐文件留底写入 → 失败时内存回滚。
+
+        远端没有检查点，所以回滚不是「撤销事务」，而是把预检时读到的旧字节
+        原样写回；恢复失败的文件如实列进错误里，绝不假装成功。
+        """
+        from ..remote.errors import RemoteError
+        from ..remote.search import plan_remote_replace
+
+        sessions = self.remote_sessions()
+        workspace = sessions.require_workspace()
+        conn = workspace.conn
+        if not conn.allow_write:
+            raise AgentError(
+                f"连接 {conn.name} 是只读的（allow_write=off），已拒绝写入。\n"
+                "  如需修改该设备上的代码，请先在「远程」面板里为它打开可写。"
+            )
+
+        prepared: list[dict[str, Any]] = []
+        for rel in rels:
+            raw_expected = expected_hits.get(rel)
+            if raw_expected is None:
+                raise ValueError(f"缺少 {rel} 的期望命中数，请重新预览")
+            try:
+                expected = int(raw_expected)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{rel} 的期望命中数必须是整数") from exc
+            plan = plan_remote_replace(
+                workspace,
+                rel,
+                str(query or ""),
+                str(replacement or ""),
+                regex=regex,
+                case_sensitive=case_sensitive,
+            )
+            if not plan.get("ok"):
+                raise ValueError(f"{rel}：{plan.get('reason') or '替换预检失败'}")
+            if int(plan["hits"]) != expected:
+                raise StaleFileError(
+                    f"{rel} 命中数与预览不一致（预览 {expected}，当前 {plan['hits']}），"
+                    "远端文件可能已被改动，请重新搜索后再替换"
+                )
+            prepared.append(plan)
+
+        written: list[dict[str, Any]] = []
+        for index, plan in enumerate(prepared):
+            rel = str(plan["path"])
+            snapshot: Path | None = None
+            try:
+                snapshot = _backup_before_write(
+                    self.agent.ctx, conn, rel, plan["oldBytes"]
+                )
+                info = workspace.write(
+                    rel,
+                    str(plan["newText"]),
+                    newline=str(plan["newline"]),
+                    encoding=str(plan["encoding"]),
+                    had_bom=bool(plan["had_bom"]),
+                    trailing_newline=bool(plan["trailingNewline"]),
+                )
+                fresh = workspace.read(rel, max_bytes=MAX_SCAN_BYTES)
+                digest = hashlib.sha256(fresh.data).hexdigest()[:16]
+            except Exception as exc:  # noqa: BLE001 — 失败必须带恢复结果上报
+                restored, failed = self._rollback_remote_replace(
+                    workspace, prepared, index
+                )
+                raise RemoteError(
+                    f"远端批量替换在 {rel} 处失败：{exc}\n"
+                    f"  已恢复：{', '.join(restored) or '（无）'}\n"
+                    f"  未恢复：{', '.join(failed) or '（无）'}"
+                ) from exc
+            byte_count = int(info.get("bytes") or len(fresh.data))
+            sessions.note_change(
+                ChangeEntry(
+                    rel_path=rel,
+                    connection=conn.name,
+                    abs_path=workspace.guard.check_read(rel),
+                    action="save",
+                    bytes=byte_count,
+                    sha256=digest,
+                    added=int(plan["added"]),
+                    removed=int(plan["removed"]),
+                    backed_up=snapshot is not None,
+                    backup_path=str(snapshot or ""),
+                )
+            )
+            self._remote_file_audit(
+                "save",
+                conn,
+                rel,
+                bytes=byte_count,
+                sha256=digest,
+                added=int(plan["added"]),
+                removed=int(plan["removed"]),
+                backed_up=snapshot is not None,
+            )
+            self.bus.publish(
+                P.event(
+                    P.REMOTE_EDIT,
+                    connection=conn.name,
+                    path=rel,
+                    action="save",
+                    added=int(plan["added"]),
+                    removed=int(plan["removed"]),
+                    strategy="replace",
+                    sha256=digest,
+                    diff=str(plan["diff"]),
+                )
+            )
+            written.append(
+                {
+                    "path": rel,
+                    "hits": int(plan["hits"]),
+                    "added": int(plan["added"]),
+                    "removed": int(plan["removed"]),
+                }
+            )
+
+        added_total = sum(item["added"] for item in written)
+        removed_total = sum(item["removed"] for item in written)
+        note = (
+            f"已批量替换远端 {len(written)} 个文件（+{added_total}/-{removed_total}）；"
+            "改动前副本已留在本机，远端不支持检查点回滚"
+        )
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        self._publish_remote_state()
+        return {
+            "ok": True,
+            "changed": len(written),
+            "files": written,
+            "checkpointId": "",
+            "checkpoint": False,
+            "backedUp": True,
+            "connection": conn.name,
+            "added": added_total,
+            "removed": removed_total,
+            "notice": note,
+        }
+
+    def _rollback_remote_replace(
+        self,
+        workspace: Any,
+        prepared: list[dict[str, Any]],
+        upto: int,
+    ) -> tuple[list[str], list[str]]:
+        """把 [0..upto] 的文件写回预检时的旧字节，返回 `(已恢复, 未恢复)`。"""
+        restored: list[str] = []
+        failed: list[str] = []
+        for plan in prepared[: upto + 1]:
+            rel = str(plan["path"])
+            try:
+                workspace.transport.write_bytes(
+                    workspace.guard.check_write(rel), plan["oldBytes"]
+                )
+                restored.append(rel)
+            except Exception:  # noqa: BLE001 — 恢复失败要如实列出，不能中断上报
+                failed.append(rel)
+        return restored, failed
+
     # ------------------------------------------------------------------ MCP（L）
     def mcp_status(self) -> dict[str, Any]:
         """`GET /api/mcp/status`：是否启用 + 每个 server 的可用性与工具清单。
@@ -3800,7 +6329,7 @@ class Session:
         「用户本人动作」：前端把图片 base64 发来，后端**按魔数**判真类型（不信
         文件名与后缀），落到 `PathGuard` 保护的 `.vibe/images/<uuid>.<ext>`，再返回
         一个 `image` 引用。正文（base64）**只留本机** —— 审计只记字节数、扩展名与
-        摘要（ADR-006）。`vision_mode=off` 时明确拒绝（界面也会隐藏入口）。
+        摘要（ADR-006）。`vision_mode=off` 时明确拒绝（界面会提示原因）。
         """
         cfg = self.agent.config
         if cfg.vision_mode == "off":
@@ -3851,6 +6380,74 @@ class Session:
             "ref": {"type": "image", "value": rel},
             "bytes": len(blob),
             "ext": ext,
+            "digest": fingerprint,
+        }
+
+    #: 普通附件上限。再大的二进制应该由用户自己放进工作区，用 `@` 引用。
+    UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+
+    def upload_file(self, name: str, data: str) -> dict[str, Any]:
+        """`POST /api/upload-file`：把前端选的普通文件落进 `.vibe/uploads/`。
+
+        与 `upload_image` 同属「用户本人动作」：不走审批、不写工作区源码，只把
+        附件落到 host 侧并记元数据（ADR-006），返回一个 `file` 引用，交给现有
+        `@` 引用通道注入上下文 —— 不新开数据通路。
+        """
+        raw = str(data or "").strip()
+        if not raw:
+            raise ValueError("文件数据为空")
+        if raw.startswith("data:"):
+            _, _, raw = raw.partition(",")
+
+        try:
+            blob = base64.b64decode(raw)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"文件不是合法的 base64 数据：{exc}") from exc
+
+        if not blob:
+            raise ValueError("文件数据为空")
+
+        if len(blob) > self.UPLOAD_MAX_BYTES:
+            raise ValueError(
+                f"文件过大（{len(blob)} 字节，上限 {self.UPLOAD_MAX_BYTES}）；"
+                "请压缩后重试，或直接放进工作区再用 @ 引用"
+            )
+
+        # 附件最终是作为**文本**注入上下文的（走既有 `file` 引用），二进制塞进去
+        # 只会变成一堆替换符。图片走多模态通道，其余二进制请用户放进工作区。
+        if b"\x00" in blob[:8192]:
+            raise ValueError(
+                "二进制文件暂不支持作为附件；请放进工作区后用 @ 或工具读取。"
+                "图片请开启 VIBE_VISION 后从图片通道上传"
+            )
+
+        # 只留文件名与安全字符：拒绝路径分隔符、Windows 保留字符与点开头。
+        safe = "".join(
+            ch for ch in Path(str(name or "")).name if ch.isalnum() or ch in "._-"
+        )[:80].strip("._") or "upload.bin"
+
+        dest_dir = self.agent.config.workspace / ".vibe" / "uploads"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / safe
+            stem, suffix, index = dest.stem, dest.suffix, 1
+            while dest.exists():
+                dest = dest_dir / f"{stem}-{index}{suffix}"
+                index += 1
+            dest.write_bytes(blob)
+        except OSError as exc:
+            raise ValueError(f"文件落盘失败：{exc}") from exc
+
+        rel = self.agent.paths.relative(dest)
+        fingerprint = file_digest(dest)
+        # 审计只记元数据：字节数、扩展名、内容摘要；附件正文不出本机。
+        self.agent.audit.record(
+            "file.upload", bytes=len(blob), ext=dest.suffix.lower(), digest=fingerprint
+        )
+        return {
+            "ref": {"type": "file", "value": rel},
+            "name": dest.name,
+            "bytes": len(blob),
             "digest": fingerprint,
         }
 
@@ -4156,6 +6753,424 @@ class Session:
         )
         return {"ok": True, **result}
 
+    # ---- 上下文源扩展（M35-E2）：终端输出快照 -----------------------------
+    def term_snapshot_put(self, term_id: str, data: str) -> dict[str, Any]:
+        """`POST /api/refs/term-snapshot`：把界面持有的终端输出段推上来。
+
+        服务端从不常驻终端正文（ADR-006，回滚缓冲只在浏览器），所以 `term`
+        ref 不能靠 term id 在服务端取内容 —— 必须由界面显式推送「用户选中的
+        那一段」。这里只保留最多 8 条短期快照，随会话消亡，不落盘、不进审计。
+        """
+        cfg = self.agent.config
+        if not cfg.terminal_enabled:
+            raise ValueError("交互式终端已被配置关闭（VIBE_TERM=0）")
+        term_id = str(term_id or "").strip()
+        text = str(data or "")
+        if not term_id:
+            raise ValueError("缺少 termId")
+        if not text.strip():
+            raise ValueError("终端快照为空")
+        alive = {
+            str(item.get("id") or "")
+            for item in (get_terminal_manager().status().get("sessions") or [])
+            if isinstance(item, dict)
+        }
+        if term_id not in alive:
+            raise ValueError("终端会话不存在或已结束，请重新选择")
+        # 单条快照硬上限：20k 字符（远小于上下文预算，解析时还会再按剩余预算截断）。
+        text = text[-20_000:]
+        token = uuid.uuid4().hex[:12]
+        with self._lock:
+            while len(self._term_snapshots) >= 8:
+                self._term_snapshots.pop(next(iter(self._term_snapshots)))
+            self._term_snapshots[token] = {"label": f"{term_id}（最近输出）", "text": text}
+        return {"token": token, "chars": len(text), "termId": term_id}
+
+    def term_snapshot_get(self, token: str) -> tuple[str, str]:
+        """refs 解析器：按 token 取终端快照；失效即明确报错（不返回空内容）。"""
+        with self._lock:
+            entry = self._term_snapshots.get(str(token or ""))
+        if entry is None:
+            raise ValueError("终端快照已失效，请重新选择终端输出")
+        return str(entry.get("label") or "终端"), str(entry.get("text") or "")
+
+    # ------------------------------------------------------------------ 调试器（M17 / ADR-044）
+    def debug_manager(self) -> Any:
+        """惰性建 / 复用 `DebugManager`。未启用时 fail-closed（400）。
+
+        **关着时连模块都不导入**：`VIBE_DEBUG=0` 时不加载 `agent_core.debug`，
+        没有管理器、没有 thread、没有子进程，与未实现前逐字节一致。
+        """
+        if not getattr(self.agent.config, "debug_enabled", False):
+            raise ValueError("调试未启用（VIBE_DEBUG）；请先在设置里开启调试器")
+        manager = self._debug
+        if manager is None:
+            from ..debug import DebugManager
+
+            cfg = self.agent.config
+            manager = DebugManager(
+                audit=self.agent.audit,
+                workspace=cfg.workspace,
+                config_path=cfg.debug_config_path,
+                adapter_override=cfg.debug_adapter,
+                timeout=cfg.debug_request_timeout,
+                max_breakpoints=cfg.debug_max_breakpoints,
+                watch_max=cfg.debug_watch_max,
+                memory_max_bytes=cfg.debug_memory_max_bytes,
+                threads_max=cfg.debug_threads_max,
+                remote_enabled=cfg.debug_remote_enabled,
+                remote_hosts=cfg.debug_remote_hosts,
+                on_state=self._on_debug_state,
+                on_output=self._on_debug_output,
+            )
+            self._debug = manager
+        return manager
+
+    def _on_debug_state(self, payload: dict[str, Any]) -> None:
+        """调试状态变化 → `debug.state`（只带元数据，ADR-006）。"""
+        self.bus.publish(P.event(P.DEBUG_STATE, **payload))
+
+    def _on_debug_output(self, payload: dict[str, Any]) -> None:
+        """调试适配器输出 → `debug.output`（正文只回本机界面，不进审计）。"""
+        self.bus.publish(P.event(P.DEBUG_OUTPUT, **payload))
+
+    @staticmethod
+    def _debug_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """把 `DebugError` 收敛成 `ValueError`（→ 400，界面显示人话原因）。"""
+        from ..debug import DebugError
+
+        try:
+            return fn(*args, **kwargs)
+        except DebugError as exc:
+            raise ValueError(str(exc)) from None
+
+    def _debug_guard_start(self) -> None:
+        """开始调试的前置闸门（C6）：执行中拒绝，避免「一边改文件一边被停住」。
+
+        调试会话已经在跑时由 manager 拒绝（单活动会话），这里只挡 `run.*`。
+        """
+        if self.state != P.STATE_IDLE:
+            raise BusyError("任务执行中，无法开始调试，请先中断或等任务结束")
+
+    def debug_state(self) -> dict[str, Any]:
+        """`GET /api/debug/state`：是否启用 + 当前会话/断点/launch 配置快照。"""
+        manager = self.debug_manager()
+        payload = manager.state()
+        payload["enabled"] = True
+        return payload
+
+    def debug_adapters(self) -> dict[str, Any]:
+        """`GET /api/debug/adapters`：适配器探测结论（没装也如实回原因）。"""
+        payload = self.debug_manager().adapters()
+        payload["enabled"] = True
+        return payload
+
+    def debug_start(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/start`：launch 一个程序并命中断点。"""
+        manager = self.debug_manager()
+        self._debug_guard_start()
+        args = body.get("args") or []
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise ValueError("args 需为字符串数组")
+        env_keys = body.get("envKeys") or []
+        if not isinstance(env_keys, list):
+            raise ValueError("envKeys 需为数组")
+        return self._debug_call(
+            manager.start,
+            mode="launch",
+            program=str(body.get("program") or "").strip(),
+            args=[str(item) for item in args],
+            cwd=str(body.get("cwd") or "").strip(),
+            env_keys=[str(item) for item in env_keys],
+            language=str(body.get("language") or "").strip().lower(),
+        )
+
+    def debug_attach(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/attach`：attach 到已在运行的调试端口（只本机）。"""
+        manager = self.debug_manager()
+        self._debug_guard_start()
+        try:
+            port = int(body.get("port") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("port 需为整数") from None
+        return self._debug_call(
+            manager.attach,
+            port=port,
+            host=str(body.get("host") or "127.0.0.1").strip(),
+            language=str(body.get("language") or "python").strip().lower(),
+            cwd=str(body.get("cwd") or "").strip(),
+        )
+
+    def debug_stop(self) -> dict[str, Any]:
+        """`POST /api/debug/stop`：停会话并回收两棵进程树。"""
+        return self._debug_call(self.debug_manager().stop, "user")
+
+    def debug_set_breakpoints(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/breakpoints`：替换某文件的断点集合并落盘。"""
+        manager = self.debug_manager()
+        items = body.get("breakpoints") or []
+        if not isinstance(items, list):
+            raise ValueError("breakpoints 需为数组")
+        return self._debug_call(
+            manager.set_breakpoints, str(body.get("file") or "").strip(), items
+        )
+
+    def debug_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/action`：continue / next / stepIn / stepOut / pause。"""
+        manager = self.debug_manager()
+        try:
+            thread_id = int(body.get("threadId") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("threadId 需为整数") from None
+        return self._debug_call(
+            manager.action, str(body.get("action") or "").strip(), thread_id
+        )
+
+    def debug_threads(self) -> dict[str, Any]:
+        return self._debug_call(self.debug_manager().threads)
+
+    def debug_stack(self, thread_id: int, start: int = 0, levels: int = 20) -> dict[str, Any]:
+        return self._debug_call(
+            self.debug_manager().stack, thread_id, start=int(start), levels=int(levels)
+        )
+
+    def debug_scopes(self, frame_id: int) -> dict[str, Any]:
+        return self._debug_call(self.debug_manager().scopes, frame_id)
+
+    def debug_variables(
+        self, variables_reference: int, start: int = 0, count: int = 100
+    ) -> dict[str, Any]:
+        return self._debug_call(
+            self.debug_manager().variables,
+            variables_reference,
+            start=int(start),
+            count=int(count),
+        )
+
+    def debug_evaluate(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/evaluate`：调试控制台求值（结果只走端点响应）。"""
+        manager = self.debug_manager()
+        try:
+            frame_id = int(body.get("frameId") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("frameId 需为整数") from None
+        return self._debug_call(
+            manager.evaluate, str(body.get("expression") or ""), frame_id
+        )
+
+    def debug_set_watch(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/watch`：整份替换监视表达式（只落表达式）。"""
+        items = body.get("expressions")
+        if items is None:
+            items = body.get("watchExpressions")
+        return self._debug_call(self.debug_manager().set_watch, items)
+
+    def debug_evaluate_watch(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/watch/evaluate`：逐条重算（结果只走端点响应）。"""
+        try:
+            frame_id = int(body.get("frameId") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("frameId 需为整数") from None
+        return self._debug_call(self.debug_manager().evaluate_watch, frame_id)
+
+    def debug_memory(self, memory_reference: str, offset: int = 0, count: int = 256) -> dict[str, Any]:
+        """`GET /api/debug/memory`：只读内存 hex（只走端点响应）。"""
+        return self._debug_call(
+            self.debug_manager().memory,
+            memory_reference,
+            offset=int(offset),
+            count=int(count),
+        )
+
+    def debug_config_get(self) -> dict[str, Any]:
+        """`GET /api/debug/config`：launch 配置 + 断点（env 只回键名）。"""
+        return self.debug_manager().config_get()
+
+    def debug_config_put(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/debug/config`：整份校验通过才落盘（宿主直写）。"""
+        self._debug_guard_start()
+        return self._debug_call(self.debug_manager().config_put, body)
+
+    # ------------------------------------------------------------------ 扩展目录（M17 / ADR-045）
+    def extensions_manager(self) -> Any:
+        """惰性建 / 复用 `ExtensionManager`。未启用时 fail-closed（400）。
+
+        **关着时连模块都不导入**：`VIBE_EXTENSIONS=0` 时不加载清单、不读书签、
+        无端点、无页签，与未实现前逐字节一致。
+        """
+        if not getattr(self.agent.config, "extensions_enabled", False):
+            raise ValueError("扩展目录未启用（VIBE_EXTENSIONS）；请先在设置里开启")
+        manager = self._extensions
+        if manager is None:
+            from ..extensions import ExtensionCatalog, ExtensionManager, ExtensionState
+
+            cfg = self.agent.config
+            manager = ExtensionManager(
+                catalog=ExtensionCatalog(
+                    path=cfg.extensions_catalog,
+                    max_entries=cfg.extensions_max_entries,
+                ),
+                state=ExtensionState(cfg.extensions_state_path),
+                audit=self.agent.audit,
+                mcp_config_path=cfg.mcp_config_path,
+                mcp_enabled=bool(getattr(cfg, "mcp_enabled", False)),
+                # 装完立即重载：`mcp__<server>__<tool>` 即刻出现在工具清单里。
+                reload=self.mcp_reload,
+            )
+            self._extensions = manager
+        return manager
+
+    def extensions_list(self) -> dict[str, Any]:
+        """`GET /api/extensions`：目录 + 已装 + 指纹核对（永不抛）。"""
+        payload = self.extensions_manager().list()
+        payload["enabled"] = True
+        return payload
+
+    def extension_install(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/extensions/install`：装成 MCP server 并重载。"""
+        entry_id = str(body.get("id") or "").strip()
+        if not entry_id:
+            raise ValueError("缺少 id")
+        return self.extensions_manager().install(entry_id)
+
+    def extension_remove(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/extensions/remove`：移除配置与台账条目。"""
+        entry_id = str(body.get("id") or "").strip()
+        if not entry_id:
+            raise ValueError("缺少 id")
+        return self.extensions_manager().remove(entry_id)
+
+    def extension_toggle(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/extensions/toggle`：逐 server 启停（不动全局 MCP 开关）。"""
+        entry_id = str(body.get("id") or "").strip()
+        if not entry_id:
+            raise ValueError("缺少 id")
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 需为布尔值")
+        return self.extensions_manager().toggle(entry_id, enabled)
+
+    # ------------------------------------------------------------------ 本地分发（M35-C）
+    def distribution_service(self) -> Any:
+        """惰性建 / 复用 `DistributionService`。未启用时 fail-closed（400）。
+
+        **关着时连模块都不导入**：`VIBE_DISTRIBUTION=0` 时不读包、不读书签、
+        无端点、无页签，与未实现前一致。密钥与「强制签名」策略每次调用都从
+        用户级设置重读，设置面板改完立刻生效。
+        """
+        if not getattr(self.agent.config, "distribution_enabled", False):
+            raise ValueError("本地分发未启用（VIBE_DISTRIBUTION）；请先开启")
+        from .settings import distribution_settings
+
+        policy = distribution_settings()
+        service = self._distribution
+        if service is None:
+            from ..distribution import DistributionService
+
+            cfg = self.agent.config
+            service = DistributionService(
+                workspace=cfg.workspace,
+                skills_dir=cfg.skills_dir,
+                mcp_config_path=cfg.mcp_config_path,
+                extensions_enabled=bool(cfg.extensions_enabled),
+                mcp_enabled=bool(getattr(cfg, "mcp_enabled", False)),
+                signing_key=policy["key"],
+                require_signed=policy["require_signed"],
+                audit=self.agent.audit,
+                reload=self.mcp_reload,
+            )
+            self._distribution = service
+        else:
+            service.signing_key = policy["key"]
+            service.require_signed = policy["require_signed"]
+        return service
+
+    def distribution_status(self) -> dict[str, Any]:
+        """`GET /api/distribution`：门控 + 默认落点 + 密钥/签名策略。"""
+        service = self.distribution_service()
+        from .settings import distribution_settings
+
+        cfg = self.agent.config
+        policy = distribution_settings()
+        return {
+            "enabled": True,
+            "kinds": ["agents", "skills", "extensions"],
+            "workspace": str(cfg.workspace),
+            "defaultExportDir": str(service.default_export_dir()),
+            "keySet": bool(policy["key"]),
+            "requireSigned": bool(policy["require_signed"]),
+            "extensionsEnabled": bool(cfg.extensions_enabled),
+            "mcpEnabled": bool(getattr(cfg, "mcp_enabled", False)),
+            "skillsEnabled": bool(cfg.skills_enabled),
+        }
+
+    def distribution_export(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/distribution/export`：导出为 `.vibepkg`。"""
+        service = self.distribution_service()
+        kind = str(body.get("kind") or "").strip()
+        if not kind:
+            raise ValueError("缺少 kind")
+        ids = body.get("ids") or []
+        if not isinstance(ids, list):
+            raise ValueError("ids 需为数组")
+        path = body.get("path")
+        if path is not None and not isinstance(path, str):
+            raise ValueError("path 需为字符串")
+        with self._lock:
+            return service.export(
+                kind,
+                ids=[str(item) for item in ids],
+                path=path or None,
+                sign=body.get("sign") is True,
+                overwrite=body.get("overwrite") is True,
+            )
+
+    def distribution_inspect(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/distribution/inspect`：只校验并预览，不落盘。"""
+        service = self.distribution_service()
+        path = str(body.get("path") or "").strip()
+        if not path:
+            raise ValueError("缺少 path")
+        return service.inspect(path)
+
+    def distribution_import(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/distribution/import`：先全量校验，再一次性落盘。"""
+        service = self.distribution_service()
+        path = str(body.get("path") or "").strip()
+        if not path:
+            raise ValueError("缺少 path")
+        flag = "http" if path.lower().startswith(("http://", "https://")) else "file"
+        with self._lock:
+            return service.import_package(
+                path,
+                overwrite=body.get("overwrite") is True,
+                reload=body.get("reload") is True,
+                origin=flag,
+            )
+
+    def distribution_index(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/distribution/index`：读取内网静态源（只 GET，不执行）。"""
+        service = self.distribution_service()
+        source = str(body.get("source") or "").strip()
+        if not source:
+            raise ValueError("缺少 source")
+        return service.read_index(source)
+
+    def distribution_install(self, body: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/distribution/install`：从内网静态源下载并安装。"""
+        service = self.distribution_service()
+        source = str(body.get("source") or "").strip()
+        entry_id = str(body.get("id") or "").strip()
+        if not source or not entry_id:
+            raise ValueError("缺少 source 或 id")
+        with self._lock:
+            return service.install_from_index(
+                source,
+                entry_id,
+                overwrite=body.get("overwrite") is True,
+                reload=body.get("reload") is True,
+            )
+
     def _terminal_env(self) -> dict[str, str]:
         """终端的子进程环境：**继承用户环境**（这是他自己的 shell）。
 
@@ -4226,6 +7241,18 @@ class Session:
             ],
         }
 
+    @staticmethod
+    def _lsp_location_api(item: dict[str, Any]) -> dict[str, Any]:
+        """LSP 的 0 基位置 → 前端 1 基行号（列保持 0 基 UTF-16）。"""
+        return {
+            "path": item.get("path") or "",
+            "outside": bool(item.get("outside")),
+            "line": int(item.get("line") or 0) + 1,
+            "char": int(item.get("char") or 0),
+            "endLine": int(item.get("endLine") or 0) + 1,
+            "endChar": int(item.get("endChar") or 0),
+        }
+
     def lsp_definition(self, path: str, line: int, char: int) -> dict[str, Any]:
         """`GET /api/lsp/definition`：跳转定义（只读）。
 
@@ -4251,16 +7278,522 @@ class Session:
             "available": True,
             "path": rel,
             "locations": [
+                self._lsp_location_api(item)
+                for item in (result.get("locations") or [])
+            ],
+        }
+
+    def _lsp_jump(
+        self, method: str, path: str, line: int, char: int, label: str
+    ) -> dict[str, Any]:
+        """跳实现 / 跳类型定义的公共门面：与 `lsp_definition` 同款校验与形状。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        query = getattr(get_manager(), method)
+        result = query(self.agent.config, abs_path, rel, int(line) - 1, int(char))
+        if not result.get("available") or result.get("unsupported"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or f"{label}不可用",
+                "total": 0,
+                "truncated": False,
+                "locations": [],
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "total": int(result.get("total") or 0),
+            "truncated": bool(result.get("truncated")),
+            "locations": [
+                self._lsp_location_api(item)
+                for item in (result.get("locations") or [])
+            ],
+        }
+
+    def lsp_implementation(
+        self, path: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """`GET /api/lsp/implementation`：跳转到实现（M25，只读）。"""
+        return self._lsp_jump("implementation", path, line, char, "跳实现")
+
+    def lsp_type_definition(
+        self, path: str, line: int, char: int
+    ) -> dict[str, Any]:
+        """`GET /api/lsp/type-definition`：跳转到类型定义（M25，只读）。"""
+        return self._lsp_jump("type_definition", path, line, char, "跳类型定义")
+
+    # ---- 阅读辅助（M26 / ADR-055）：只读查询 ------------------------------
+    def _lsp_read(
+        self, method: str, path: str, line: int, char: int, **extra: Any
+    ) -> tuple[str, dict[str, Any]]:
+        """阅读辅助的公共校验：路径只读、必须是普通文件；返回 `(rel, result)`。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        query = getattr(get_manager(), method)
+        return rel, query(
+            self.agent.config, abs_path, rel, int(line) - 1, int(char), **extra
+        )
+
+    def _lsp_read_base(
+        self, rel: str, result: dict[str, Any], label: str, **empty: Any
+    ) -> dict[str, Any]:
+        """把不可用与成功两种形态的前缀统一，正文由各门面自己填。"""
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or f"{label}不可用",
+                "total": 0,
+                "truncated": False,
+                **empty,
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "total": int(result.get("total") or 0),
+            "truncated": bool(result.get("truncated")),
+        }
+
+    def lsp_hover(self, path: str, line: int, char: int) -> dict[str, Any]:
+        """`GET /api/lsp/hover`：悬停文档（M26，只读）。"""
+        rel, result = self._lsp_read("hover", path, line, char)
+        payload = self._lsp_read_base(rel, result, "悬停文档", contents=[])
+        if payload["available"]:
+            payload["contents"] = [
                 {
-                    "path": item.get("path") or "",
-                    "outside": bool(item.get("outside")),
+                    "kind": str(item.get("kind") or "plaintext"),
+                    "text": str(item.get("text") or ""),
+                }
+                for item in (result.get("contents") or [])
+                if isinstance(item, dict)
+            ]
+        return payload
+
+    def lsp_signature(self, path: str, line: int, char: int) -> dict[str, Any]:
+        """`GET /api/lsp/signature`：参数提示（M26，只读）。"""
+        rel, result = self._lsp_read("signature_help", path, line, char)
+        payload = self._lsp_read_base(
+            rel,
+            result,
+            "参数提示",
+            signatures=[],
+            activeSignature=0,
+            activeParameter=0,
+        )
+        if payload["available"]:
+            payload["signatures"] = [
+                {
+                    "label": str(item.get("label") or ""),
+                    "documentation": str(item.get("documentation") or ""),
+                    "parameters": [
+                        {
+                            "label": str(param.get("label") or ""),
+                            "documentation": str(param.get("documentation") or ""),
+                        }
+                        for param in (item.get("parameters") or [])
+                        if isinstance(param, dict)
+                    ],
+                }
+                for item in (result.get("signatures") or [])
+                if isinstance(item, dict)
+            ]
+            payload["activeSignature"] = int(result.get("activeSignature") or 0)
+            payload["activeParameter"] = int(result.get("activeParameter") or 0)
+        return payload
+
+    def lsp_highlight(self, path: str, line: int, char: int) -> dict[str, Any]:
+        """`GET /api/lsp/highlight`：同文件同名标记（M26，只读；行号 1 基）。"""
+        rel, result = self._lsp_read("document_highlights", path, line, char)
+        payload = self._lsp_read_base(rel, result, "同名标记", ranges=[])
+        if payload["available"]:
+            payload["ranges"] = [
+                {
                     "line": int(item.get("line") or 0) + 1,
                     "char": int(item.get("char") or 0),
                     "endLine": int(item.get("endLine") or 0) + 1,
                     "endChar": int(item.get("endChar") or 0),
+                    "kind": str(item.get("kind") or "text"),
                 }
+                for item in (result.get("ranges") or [])
+                if isinstance(item, dict)
+            ]
+        return payload
+
+    def lsp_completion(
+        self, path: str, line: int, char: int, trigger: str = ""
+    ) -> dict[str, Any]:
+        """`GET /api/lsp/completion`：符号补全（M28，只读；行号 1 基）。"""
+        rel, result = self._lsp_read(
+            "completion",
+            path,
+            line,
+            char,
+            trigger=str(trigger or ""),
+            include_edits=self.agent.config.completion_enhanced,
+        )
+        payload = self._lsp_read_base(
+            rel, result, "符号补全", items=[], isIncomplete=False
+        )
+        if payload["available"]:
+            payload["isIncomplete"] = bool(result.get("isIncomplete"))
+            items: list[dict[str, Any]] = []
+            for item in result.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                row: dict[str, Any] = {
+                    "label": str(item.get("label") or ""),
+                    "kind": int(item.get("kind") or 0),
+                    "detail": str(item.get("detail") or ""),
+                    "documentation": str(item.get("documentation") or ""),
+                    "insertText": str(item.get("insertText") or ""),
+                    "sortText": str(item.get("sortText") or ""),
+                    "filterText": str(item.get("filterText") or ""),
+                    "deprecated": bool(item.get("deprecated")),
+                    "snippet": bool(item.get("snippet")),
+                }
+                rng = item.get("range")
+                if isinstance(rng, dict):
+                    row["range"] = {
+                        "line": int(rng.get("line") or 0) + 1,
+                        "char": int(rng.get("char") or 0),
+                        "endLine": int(rng.get("endLine") or 0) + 1,
+                        "endChar": int(rng.get("endChar") or 0),
+                    }
+                extra = item.get("additionalEdits")
+                if isinstance(extra, list) and extra:
+                    row["additionalEdits"] = [
+                        {
+                            "line": int(edit.get("line") or 0) + 1,
+                            "char": int(edit.get("char") or 0),
+                            "endLine": int(edit.get("endLine") or 0) + 1,
+                            "endChar": int(edit.get("endChar") or 0),
+                            "newText": str(edit.get("newText") or ""),
+                        }
+                        for edit in extra
+                        if isinstance(edit, dict)
+                    ]
+                items.append(row)
+            payload["items"] = items
+        return payload
+
+    # ---- 代码智能（M19 / ADR-048）：只读查询 ------------------------------
+    def lsp_references(self, path: str, line: int, char: int) -> dict[str, Any]:
+        """`GET /api/lsp/references`：跨文件引用（只读，不落盘）。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        result = get_manager().references(
+            self.agent.config, abs_path, rel, int(line) - 1, int(char)
+        )
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "total": 0,
+                "truncated": False,
+                "files": [],
+                "locations": [],
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "total": int(result.get("total") or 0),
+            "truncated": bool(result.get("truncated")),
+            "files": result.get("files") or [],
+            "locations": [
+                self._lsp_location_api(item)
                 for item in (result.get("locations") or [])
             ],
+        }
+
+    def lsp_symbols(self, path: str) -> dict[str, Any]:
+        """`GET /api/lsp/symbols`：文件大纲（只读）。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        result = get_manager().symbols(self.agent.config, abs_path, rel)
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "total": 0,
+                "truncated": False,
+                "symbols": [],
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "total": int(result.get("total") or 0),
+            "truncated": bool(result.get("truncated")),
+            "symbols": [
+                {
+                    **self._lsp_location_api(item),
+                    "name": item.get("name") or "",
+                    "detail": item.get("detail") or "",
+                    "kind": int(item.get("kind") or 0),
+                    "kindLabel": item.get("kindLabel") or "符号",
+                    "container": item.get("container") or "",
+                    "depth": int(item.get("depth") or 0),
+                }
+                for item in (result.get("symbols") or [])
+            ],
+        }
+
+    def lsp_workspace_symbols(self, path: str, query: str) -> dict[str, Any]:
+        """`GET /api/lsp/workspace-symbols`：全仓符号搜索（M25，只读）。
+
+        LSP 不可用或服务器未声明 `workspaceSymbolProvider` 时，本机工作区降级为
+        有界本地符号扫描；远端工作区不降级（路径不在本机），如实返回不可用。
+        """
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        text = (query or "").strip()
+        if not text:
+            return {
+                "available": True,
+                "path": rel,
+                "language": "",
+                "server": "",
+                "degraded": "",
+                "reason": "请输入符号名",
+                "total": 0,
+                "truncated": False,
+                "symbols": [],
+            }
+        result = get_manager().workspace_symbols(
+            self.agent.config, abs_path, rel, text
+        )
+        if result.get("available") and not result.get("unsupported"):
+            return {
+                "available": True,
+                "path": rel,
+                "language": result.get("language") or "",
+                "server": result.get("server") or "",
+                "degraded": "",
+                "reason": "",
+                "total": int(result.get("total") or 0),
+                "truncated": bool(result.get("truncated")),
+                "symbols": [
+                    {
+                        **self._lsp_location_api(item),
+                        "name": item.get("name") or "",
+                        "detail": "",
+                        "kind": int(item.get("kind") or 0),
+                        "kindLabel": item.get("kindLabel") or "符号",
+                        "container": item.get("container") or "",
+                        "depth": 0,
+                    }
+                    for item in (result.get("symbols") or [])
+                ],
+            }
+        reason = result.get("reason") or "LSP 不可用"
+        if self._is_remote_workspace():
+            return {
+                "available": False,
+                "path": rel,
+                "reason": reason,
+                "degraded": "",
+                "total": 0,
+                "truncated": False,
+                "symbols": [],
+            }
+        limit = max(
+            1,
+            min(int(getattr(self.agent.config, "lsp_symbols_max", 500) or 500), 5000),
+        )
+        scanned = navigation.scan_symbols(paths.root_resolved, text, limit=limit)
+        symbols = [
+            {
+                "path": row["path"],
+                "outside": False,
+                "line": int(row["line"]) + 1,
+                "char": int(row["column"]),
+                "endLine": int(row["line"]) + 1,
+                "endChar": int(row["column"]),
+                "name": row["name"],
+                "detail": "",
+                "kind": 0,
+                "kindLabel": row["kindLabel"],
+                "container": "",
+                "depth": 0,
+            }
+            for row in scanned.get("symbols") or []
+        ]
+        return {
+            "available": True,
+            "path": rel,
+            "language": "",
+            "server": "",
+            "degraded": "local-scan",
+            "reason": f"{reason}；已降级为本地符号扫描",
+            "total": len(symbols),
+            "truncated": bool(scanned.get("truncated")),
+            "symbols": symbols,
+        }
+
+    def quick_open(self, query: str) -> dict[str, Any]:
+        """`GET /api/quick-open`：工作区相对路径模糊匹配（M25，只读、本机 only）。"""
+        if self._is_remote_workspace():
+            return {
+                "available": False,
+                "reason": "远端工作区不支持快速打开（路径不在本机）",
+                "files": [],
+                "scanned": 0,
+                "truncated": False,
+            }
+        limit = max(
+            1,
+            min(int(getattr(self.agent.config, "search_max_results", 200) or 200), 5000),
+        )
+        result = navigation.quick_open(
+            self.agent.paths.root_resolved, query or "", limit=limit
+        )
+        return {"available": True, **result}
+
+    def lsp_calls(
+        self,
+        path: str,
+        line: int,
+        char: int,
+        direction: str = "in",
+        depth: int | None = None,
+    ) -> dict[str, Any]:
+        """`GET /api/lsp/calls`：调用关系（只读）。`depth` 省略时用配置值。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        result = get_manager().call_hierarchy(
+            self.agent.config,
+            abs_path,
+            rel,
+            int(line) - 1,
+            int(char),
+            direction=str(direction or "in"),
+            depth=None if depth is None else int(depth),
+        )
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "root": None,
+                "nodes": [],
+                "edges": [],
+                "truncated": False,
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "root": result.get("root"),
+            "nodes": [
+                {
+                    **self._lsp_location_api(item),
+                    "id": item.get("id") or "",
+                    "name": item.get("name") or "",
+                    "detail": item.get("detail") or "",
+                    "kind": int(item.get("kind") or 0),
+                    "kindLabel": item.get("kindLabel") or "符号",
+                    "root": bool(item.get("root")),
+                }
+                for item in (result.get("nodes") or [])
+            ],
+            "edges": result.get("edges") or [],
+            "truncated": bool(result.get("truncated")),
+            "reason": result.get("reason") or "",
+        }
+
+    def lsp_impact(
+        self, path: str, line: int, char: int, depth: int | None = None
+    ) -> dict[str, Any]:
+        """`GET /api/lsp/impact`：引用 + 调用者按文件聚合（只读）。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        result = get_manager().impact(
+            self.agent.config,
+            abs_path,
+            rel,
+            int(line) - 1,
+            int(char),
+            depth=None if depth is None else int(depth),
+        )
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "files": [],
+                "totals": {},
+                "truncated": False,
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "files": result.get("files") or [],
+            "totals": result.get("totals") or {},
+            "truncated": bool(result.get("truncated")),
+            "reason": result.get("reason") or "",
+        }
+
+    def lsp_actions(self, path: str, line: int, char: int) -> dict[str, Any]:
+        """`GET /api/lsp/actions`：当前位置可用的代码操作（只读列表）。"""
+        paths = self.agent.paths
+        abs_path = paths.check_read(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+        result = get_manager().code_actions(
+            self.agent.config, abs_path, rel, int(line) - 1, int(char)
+        )
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "actions": [],
+                "total": 0,
+                "truncated": False,
+            }
+        return {
+            "available": True,
+            "path": rel,
+            "language": result.get("language") or "",
+            "server": result.get("server") or "",
+            "actions": result.get("actions") or [],
+            "total": int(result.get("total") or 0),
+            "truncated": bool(result.get("truncated")),
         }
 
     def lsp_rename_preview(
@@ -4422,6 +7955,361 @@ class Session:
             "notice": note,
         }
 
+    # ---- 代码智能（M19 / ADR-048）：安全重构 ------------------------------
+    def lsp_action_preview(
+        self, path: str, line: int, char: int, action_id: str
+    ) -> dict[str, Any]:
+        """`POST /api/lsp/actions/preview`：算代码操作的逐文件 diff，**不落盘**。
+
+        安全边界（ADR-048）：只接受带 `edit` 的操作；服务端 `command` 一律不执行。
+        纯命令操作在列表里已被标为不可应用，这里再兜一层，避免前端绕过。
+        """
+        action_id = (action_id or "").strip()
+        if not action_id:
+            raise ValueError("缺少 actionId 参数")
+        paths = self.agent.paths
+        self._ensure_write_enabled()
+        abs_path = paths.check_write(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+
+        result = get_manager().code_actions(
+            self.agent.config, abs_path, rel, int(line) - 1, int(char), with_edit=True
+        )
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "files": [],
+                "edits": 0,
+            }
+        action = next(
+            (
+                item
+                for item in (result.get("actions") or [])
+                if item.get("id") == action_id
+            ),
+            None,
+        )
+        if action is None:
+            # 服务器重算后列表变了（例如诊断刷新）：不做模糊匹配，直接要求重取
+            raise ValueError("代码操作已失效，请重新获取")
+        if action.get("disabled"):
+            raise ValueError(action.get("reason") or "该操作当前不可用")
+        if not action.get("hasEdit"):
+            raise ValueError(action.get("reason") or "该操作没有可应用的文本编辑")
+
+        files: list[dict[str, Any]] = []
+        for item in _workspace_edit_files(action.get("edit")):
+            target = self._rename_target(item)
+            if target is not None:
+                files.append(target)
+        total = sum(len(item["edits"]) for item in files)
+        title = str(action.get("title") or "")
+
+        token = uuid.uuid4().hex[:16]
+        with self._lock:
+            self._actions[token] = {"files": files}
+        self.agent.audit.record(
+            "lsp.action.preview",
+            path=rel,
+            line=int(line),
+            char=int(char),
+            files=len(files),
+            edits=total,
+            # 操作标题来自语言服务器（外部文本），只留指纹与长度（ADR-006）
+            action_digest=digest(title),
+            action_chars=len(title),
+        )
+        response: dict[str, Any] = {
+            "available": True,
+            "token": token,
+            "path": rel,
+            "edits": total,
+            "noChange": not total,
+            "files": [
+                {
+                    "path": item["rel"],
+                    "diff": item["diff"],
+                    "added": item["added"],
+                    "removed": item["removed"],
+                    "edits": len(item["edits"]),
+                }
+                for item in files
+            ],
+        }
+        if action.get("commandIgnored"):
+            response["notice"] = "已忽略服务端命令，只应用文本编辑"
+        return response
+
+    def lsp_action_apply(self, token: str) -> dict[str, Any]:
+        """`POST /api/lsp/actions/apply`：按 token 应用代码操作（M19）。
+
+        与 `lsp_rename_apply` **结构同构**，但不抽公共函数：治理面要求
+        `audit.record(...)` 的事件名是字面量，传变量会被判成「无调用点的死规则」。
+        两条写路径共享同一套边界：运行中 409、整批校验、事务回滚、逐文件审计。
+        """
+        with self._lock:
+            if self._state != P.STATE_IDLE:
+                raise BusyError("任务执行中，无法应用代码操作，请等任务结束或先中断")
+            draft = self._actions.get(token)
+        if draft is None:
+            raise ValueError("代码操作草稿已失效，请重新生成")
+
+        files: list[dict[str, Any]] = draft["files"]
+        paths = self.agent.paths
+        prepared: list[dict[str, Any]] = []
+        for item in files:
+            paths.check_write(item["rel"])
+            if not item["abs"].is_file():
+                raise StaleFileError(f"{item['rel']} 已不存在，代码操作已失效")
+            if TextDoc.load(item["abs"]).text != item["old_text"]:
+                raise StaleFileError(
+                    f"{item['rel']} 已被改动，代码操作已失效，请重新打开后再试"
+                )
+            prepared.append(item)
+
+        touched: list[str] = []
+        added_total = removed_total = 0
+        txn = EditTransaction(paths=paths, snapshot=self.agent.ctx.snapshot_before)
+        for item in prepared:
+            txn.add_overwrite(item["abs"], item["new_text"], overwrite=True)
+        try:
+            report = txn.commit()
+        except TransactionError as exc:
+            self.agent.audit.record(
+                "edit.transaction",
+                files_count=len(prepared),
+                changed_count=0,
+                added=0,
+                removed=0,
+                strategy="atomic",
+                rolled_back=exc.rolled_back,
+            )
+            raise
+        by_rel = {item["rel"]: item for item in prepared}
+        for plan in report.changed:
+            item = by_rel[plan.rel_path]
+            self.agent.ctx.record_change(
+                path=plan.rel_path, diff=plan.diff, added=plan.added, removed=plan.removed
+            )
+            self.agent.audit.record(
+                "lsp.action.apply",
+                path=plan.rel_path,
+                edits=len(item["edits"]),
+                added=plan.added,
+                removed=plan.removed,
+                strategy="lsp-code-action",
+            )
+            touched.append(plan.rel_path)
+            added_total += plan.added
+            removed_total += plan.removed
+
+        with self._lock:
+            self._actions.pop(token, None)
+        if not touched:
+            note = "代码操作没有产生实际改动"
+            self._record_notice(note)
+            return {"ok": True, "changed": False, "files": 0, "paths": [], "notice": note}
+        note = f"已应用代码操作：{len(touched)} 个文件（+{added_total}/-{removed_total}）"
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {
+            "ok": True,
+            "changed": True,
+            "files": len(touched),
+            "paths": touched,
+            "added": added_total,
+            "removed": removed_total,
+            "notice": note,
+        }
+
+    # ---- 补全增强（M35-E1）：附带编辑的显式预览与应用 --------------------
+    def completion_edits_preview(
+        self, path: str, line: int, char: int, label: str
+    ) -> dict[str, Any]:
+        """`POST /api/complete/edits/preview`：算 `additionalTextEdits` 的 diff。
+
+        只算不落盘。候选必须由「重新请求一次 LSP 补全 + label 精确匹配」得到 ——
+        前端回传的编辑内容一律不被信任，token 才是唯一凭据（与重命名同一纪律）。
+        """
+        label = (label or "").strip()
+        if not label:
+            raise ValueError("缺少 label 参数")
+        paths = self.agent.paths
+        self._ensure_write_enabled()
+        abs_path = paths.check_write(path)
+        if not abs_path.is_file():
+            raise ValueError(f"{paths.relative(abs_path)} 不存在或不是普通文件")
+        rel = paths.relative(abs_path)
+
+        result = get_manager().completion(
+            self.agent.config,
+            abs_path,
+            rel,
+            int(line) - 1,
+            int(char),
+            include_edits=True,
+        )
+        if not result.get("available"):
+            return {
+                "available": False,
+                "path": rel,
+                "reason": result.get("reason") or "LSP 不可用",
+                "files": [],
+                "edits": 0,
+            }
+        candidate = next(
+            (
+                item
+                for item in (result.get("items") or [])
+                if item.get("label") == label
+            ),
+            None,
+        )
+        if candidate is None:
+            raise ValueError("补全候选已失效，请重新触发补全")
+        edits = [
+            {
+                "startLine": int(edit.get("line") or 0),
+                "startChar": int(edit.get("char") or 0),
+                "endLine": int(edit.get("endLine") or 0),
+                "endChar": int(edit.get("endChar") or 0),
+                "newText": str(edit.get("newText") or ""),
+            }
+            for edit in (candidate.get("additionalEdits") or [])
+            if isinstance(edit, dict)
+        ]
+        base = {"available": True, "path": rel, "edits": len(edits)}
+        if not edits:
+            return {**base, "token": "", "noChange": True, "files": []}
+
+        doc = TextDoc.load(abs_path)
+        new_text = _apply_lsp_edits(doc.text, edits)
+        if new_text is None:
+            raise ValueError("语言服务器返回的附带编辑存在重叠，已拒绝应用")
+        if new_text == doc.text:
+            return {**base, "token": "", "noChange": True, "files": []}
+
+        plan = plan_overwrite(abs_path, new_text, rel_path=rel)
+        files = [
+            {
+                "abs": abs_path,
+                "rel": rel,
+                "old_text": doc.text,
+                "new_text": new_text,
+                "diff": plan.diff,
+                "added": plan.added,
+                "removed": plan.removed,
+                "edits": edits,
+            }
+        ]
+        token = uuid.uuid4().hex[:16]
+        with self._lock:
+            self._completion_edits[token] = {"files": files}
+        self.agent.audit.record(
+            "edit.completion.preview",
+            path=rel,
+            line=int(line),
+            char=int(char),
+            edits=len(edits),
+            files=1,
+        )
+        return {
+            **base,
+            "token": token,
+            "noChange": False,
+            "files": [
+                {
+                    "path": item["rel"],
+                    "diff": item["diff"],
+                    "added": item["added"],
+                    "removed": item["removed"],
+                    "edits": len(item["edits"]),
+                }
+                for item in files
+            ],
+        }
+
+    def completion_edits_apply(self, token: str) -> dict[str, Any]:
+        """`POST /api/complete/edits/apply`：按 token 应用附带编辑（M35-E1）。
+
+        与 `lsp_action_apply` 结构同构：运行中 409、整批校验、事务回滚、
+        检查点可撤销。事件名写字面量（治理面要求）。
+        """
+        with self._lock:
+            if self._state != P.STATE_IDLE:
+                raise BusyError("任务执行中，无法应用补全附带编辑，请等任务结束或先中断")
+            draft = self._completion_edits.get(token)
+        if draft is None:
+            raise ValueError("补全附带编辑草稿已失效，请重新触发补全")
+        files: list[dict[str, Any]] = draft["files"]
+        paths = self.agent.paths
+        for item in files:
+            paths.check_write(item["rel"])
+            if not item["abs"].is_file():
+                raise StaleFileError(f"{item['rel']} 已不存在，补全附带编辑已失效")
+            if TextDoc.load(item["abs"]).text != item["old_text"]:
+                raise StaleFileError(
+                    f"{item['rel']} 已被改动，补全附带编辑已失效，请重新触发补全"
+                )
+
+        txn = EditTransaction(paths=paths, snapshot=self.agent.ctx.snapshot_before)
+        for item in files:
+            txn.add_overwrite(item["abs"], item["new_text"], overwrite=True)
+        try:
+            report = txn.commit()
+        except TransactionError as exc:
+            self.agent.audit.record(
+                "edit.transaction",
+                files_count=len(files),
+                changed_count=0,
+                added=0,
+                removed=0,
+                strategy="atomic",
+                rolled_back=exc.rolled_back,
+            )
+            raise
+        by_rel = {item["rel"]: item for item in files}
+        touched: list[str] = []
+        added_total = removed_total = 0
+        for plan in report.changed:
+            item = by_rel[plan.rel_path]
+            self.agent.ctx.record_change(
+                path=plan.rel_path, diff=plan.diff, added=plan.added, removed=plan.removed
+            )
+            touched.append(plan.rel_path)
+            added_total += plan.added
+            removed_total += plan.removed
+
+        with self._lock:
+            self._completion_edits.pop(token, None)
+        self.agent.audit.record(
+            "edit.completion.apply",
+            files=len(touched),
+            added=added_total,
+            removed=removed_total,
+            ok=True,
+        )
+        if not touched:
+            note = "补全附带编辑没有产生实际改动"
+            self._record_notice(note)
+            return {"ok": True, "changed": False, "files": 0, "paths": [], "notice": note}
+        note = f"已应用补全附带编辑：{len(touched)} 个文件（+{added_total}/-{removed_total}）"
+        self._record_notice(note)
+        self.bus.publish(P.event(P.RUN_NOTICE, runId=self.run_id, text=note))
+        return {
+            "ok": True,
+            "changed": True,
+            "files": len(touched),
+            "paths": touched,
+            "added": added_total,
+            "removed": removed_total,
+            "notice": note,
+        }
+
     def _rename_target(self, item: dict[str, Any]) -> dict[str, Any] | None:
         """把一个 uri 的 edits 归一成「读旧文 → 算新文 → 出 diff」的落盘素材。
 
@@ -4549,6 +8437,36 @@ class Session:
         # 图片输入（N / P1-10）：只有显式开启（vision_mode != off）时才会解析图片；
         # off 时 `image` 引用逐条降级为提示（见 resolve_refs），消息仍是纯字符串。
         # 引用解析要读磁盘，放在锁外完成，避免占着会话锁做 IO。
+        # 扩展引用（M35-E2）：只有显式开启才注入解析器；关闭时三个参数为 None，
+        # 解析层按原四类白名单拒绝，行为与改造前一致。
+        extended = bool(cfg.context_refs_extended)
+        term_resolver = self.term_snapshot_get if extended else None
+        web_fetcher = None
+        if extended:
+            from ..tools.web import fetch_text
+
+            def _fetch_ref(url: str) -> tuple[str, str]:
+                host = urllib.parse.urlsplit(url).hostname or ""
+                try:
+                    label, body, nbytes = fetch_text(
+                        cfg, url, max_chars=cfg.tool_output_limit or 8_000
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 逐条降级由解析层处理
+                    self.agent.audit.record(
+                        "refs.web",
+                        host=digest(host),
+                        bytes=0,
+                        ok=False,
+                        reason=type(exc).__name__,
+                    )
+                    raise
+                self.agent.audit.record(
+                    "refs.web", host=digest(host), bytes=nbytes, ok=True, reason=""
+                )
+                return label, body
+
+            web_fetcher = _fetch_ref
+
         prompt, resolution = build_refs_prompt(
             self.agent.paths,
             text,
@@ -4556,6 +8474,10 @@ class Session:
             allow_images=cfg.vision_mode != "off",
             max_image_bytes=cfg.vision_max_image_bytes,
             remote_resolver=self._remote_ref_resolver(),
+            extended=extended,
+            term_resolver=term_resolver,
+            web_fetcher=web_fetcher,
+            docs_max_files=cfg.refs_docs_max_files,
         )
         # 无图片时保持纯字符串 —— 逐字节兼容（请求体与改造前完全一致）；
         # 有图片时组装成 parts 列表（先文字、后图片）。
@@ -4719,8 +8641,10 @@ class Session:
             self._notices.clear()
             self._rewrites.clear()
             self._renames.clear()
+            self._actions.clear()
             self._drafts.clear()
             self._completions.clear()
+            self._review_cache.clear()
             self._answer = ""
             self._error = ""
             self._run_seq = 0
@@ -4741,13 +8665,122 @@ class Session:
                 return self._approve(request) in {"approve", "approve_all"}
         return service.deliver(key, approve, self.agent.paths.check_write)
 
+    def collaboration_preview_apply(self, key, target="", strategy="fail"):
+        """预览落盘：只算「新增/相同/冲突」，不写工作区、不弹审批。"""
+        return self.collaboration_service().preview_apply(key, target, strategy)
+
+    def collaboration_apply(self, key, target="", strategy="fail"):
+        """把已验收成果应用到工作区：写入前弹一次审批，审批后原子落盘。"""
+        service = self.collaboration_service()
+        if not self.agent.config.allow_write:
+            raise AgentError("当前会话不允许写入工作区")
+        def approve(project, files, destination, mode):
+            preview = "\n".join(
+                f"{item['name']} · {item['status']} · {item['bytes']} bytes · {item['sha256']}"
+                for item in files
+            )
+            request = ApprovalRequest(
+                tool="collaboration_apply",
+                arguments={"projectId": key, "destination": str(destination), "strategy": mode},
+                risk=Risk.REVIEW,
+                reason="把已验收的协作成果应用到工作区",
+                preview=ToolPreview(kind="text", body=preview,
+                                    summary=f"写入 {len(files)} 个文件（{mode}）"),
+            )
+            with self._collaboration_approval_lock:
+                return self._approve(request) in {"approve", "approve_all"}
+        return service.apply(key, target, strategy, approve,
+                             None if self._is_remote_workspace()
+                             else self.agent.paths.check_write)
+
+    def collaboration_rollback(self, key, record_id):
+        """撤回一次落盘：还原备份、删除新增文件；文件被改过则拒绝。"""
+        service = self.collaboration_service()
+        if not self.agent.config.allow_write:
+            raise AgentError("当前会话不允许写入工作区")
+        def approve(project, files, destination, mode):
+            preview = "\n".join(f"{item['name']} · 还原/删除" for item in files)
+            request = ApprovalRequest(
+                tool="collaboration_rollback",
+                arguments={"projectId": key, "record": record_id, "destination": str(destination)},
+                risk=Risk.REVIEW,
+                reason="撤回上一次应用到工作区的协作成果",
+                preview=ToolPreview(kind="text", body=preview, summary=f"撤回 {len(files)} 个文件"),
+            )
+            with self._collaboration_approval_lock:
+                return self._approve(request) in {"approve", "approve_all"}
+        return service.rollback(key, record_id, approve,
+                                None if self._is_remote_workspace()
+                                else self.agent.paths.check_write)
+
+    def discussion_active(self) -> bool:
+        """多智能体讨论是否正在跑（运行时关闭开关前的前置检查）。"""
+        return self._discussion_thread is not None and self._discussion_thread.is_alive()
+
+    def collaboration_active(self) -> bool:
+        """是否有协作任务正在执行（运行时关闭开关前的前置检查）。"""
+        service = self._collaboration
+        return bool(service is not None and getattr(service, "active", None))
+
+    def disable_collaboration(self) -> None:
+        """关闭协作执行时释放服务与数据库句柄，下次开启按需重建。"""
+        with self._collaboration_lock:
+            if self._collaboration is not None:
+                self._collaboration.close()
+                self._collaboration = None
+
+    def _apply_verify(self) -> dict:
+        """应用后自动验证（C2 同一套命令与白名单，免审批但不免检）。
+
+        落盘已经成功；验证结果只用于展示与审计，**不自动回滚** —— 回滚会
+        覆盖用户随后的人工修改，代价远大于把失败暴露在界面上。
+        """
+        config = self.agent.config
+        command = (getattr(config, "verify_command", "") or "").strip()
+        if not command:
+            return {"status": "skipped",
+                    "reason": "未配置自动验证命令（VIBE_VERIFY_COMMAND 或 VIBE.md 的 verify: 行）"}
+        try:
+            analysis = self.agent.commands.ensure_allowed(command)
+        except AgentError as exc:
+            return {"status": "skipped", "command": command,
+                    "reason": f"验证命令被安全策略拒绝（{exc}）"}
+        timeout = max(1, int(getattr(config, "command_timeout", 60) or 60))
+        started = time.monotonic()
+        try:
+            outcome = run_capture(
+                config,
+                analysis,
+                command,
+                timeout=timeout,
+                audit=self.agent.audit,
+            )
+        except ExecTimeout:
+            return {"status": "timeout", "command": command,
+                    "reason": f"验证命令超过 {timeout}s 未结束",
+                    "durationMs": int((time.monotonic() - started) * 1000)}
+        except (OSError, RemoteError) as exc:
+            return {"status": "skipped", "command": command,
+                    "reason": f"验证命令启动失败（{exc}）"[:300]}
+        output = ((outcome.stdout or "") + "\n" + (outcome.stderr or "")).strip()
+        return {
+            "status": "passed" if outcome.returncode == 0 else "failed",
+            "command": command,
+            "executable": analysis.executable,
+            "exitCode": outcome.returncode,
+            # 只留尾部：测试失败摘要通常在最末，且不让 long output 撑大记录。
+            "outputTail": output[-4000:],
+            "outputChars": len(output),
+            "durationMs": int((time.monotonic() - started) * 1000),
+            "at": time.time(),
+        }
+
     def collaboration_service(self):
         from ..collaboration import CollaborationService
         from ..collaboration.agent import AgentRunner
+        from ..collaboration.targets import target_for
         if not self.agent.config.collaboration_enabled:
-            raise AgentError("协作执行未启用（VIBE_COLLABORATION=1）")
-        if self._is_remote_workspace():
-            raise AgentError("首版协作执行仅支持本地工作区")
+            raise AgentError("协作执行未启用（可在设置面板开启，或设 VIBE_COLLABORATION=1）")
         with self._collaboration_lock:
             if self._collaboration is None:
                 def approve(request):
@@ -4758,29 +8791,115 @@ class Session:
                     self.bus.publish(event)
                     self.agent.audit.record("collaboration.state", project_id=event["projectId"],
                                             task_id=event["taskId"], state=event["taskState"] or event["state"])
+                def activity(event):
+                    # 子智能体每吐一次流式增量/工具事件就打个心跳：卡死判定按
+                    # 「多久没进展」算，不能让慢模型下正常推进的任务被误杀。
+                    # collaboration.call 是模型调用的起止（静默长调用不是卡死），
+                    # 只给调度器用，不推给界面。
+                    kind = event.get("type")
+                    if self._collaboration is not None:
+                        if kind == "collaboration.call":
+                            self._collaboration.call_state(event.get("projectId"), event.get("taskId"),
+                                                           phase=event.get("phase"),
+                                                           timeout=event.get("timeout") or 0)
+                        else:
+                            self._collaboration.touch(event.get("projectId"), event.get("taskId"))
+                    if kind != "collaboration.call":
+                        self.bus.publish(event)
                 self._collaboration = CollaborationService(self.agent.config.workspace,
-                    AgentRunner(self.agent, approve, self._collaboration_constraints), emit=emit)
+                    AgentRunner(self.agent, approve, self._collaboration_constraints,
+                                activity=activity, profiles=self._collaboration_profiles),
+                    emit=emit, retries=self.agent.config.collaboration_retries,
+                    verify=self._apply_verify, audit=self.agent.audit,
+                    retention_days=self.agent.config.collaboration_apply_retention_days,
+                    # 远端工作区只换「交付物落点」：记录、留底、审计仍写本机锚点。
+                    target=target_for(self.agent.config, self.agent.config.workspace))
             return self._collaboration
+
+    # ------------------------------------------------------------------ Spec（M35-D）
+    def spec_service(self):
+        """惰性构造 Spec 服务；未启用时抛错且**不导入** spec 包。"""
+        if not self.agent.config.spec_enabled:
+            raise AgentError("Spec 驱动开发未启用（设 VIBE_SPEC=1）")
+        if self._spec_service is None:
+            from ..spec import SpecService
+
+            self._spec_service = SpecService(
+                self.agent.config.workspace,
+                verify=self._apply_verify,
+                audit=self.agent.audit,
+            )
+        return self._spec_service
+
+    def spec_status(self) -> dict:
+        return {"enabled": True, **self.spec_service().status()}
+
+    def spec_verify(self, slug: str = "") -> dict:
+        return self.spec_service().verify_spec(slug.strip() or None)
+
+    def _spec_plan_summary(self) -> dict | None:
+        """计划卡附带的 spec 摘要。关闭/未落盘/台账损坏时一律 None。"""
+        if not self.agent.config.spec_enabled:
+            return None
+        try:
+            return self.spec_service().summary()
+        except (AgentError, ValueError):
+            return None
+
+    def _state_plan(self) -> dict:
+        """`describe()` 里的计划快照：刷新页面后计划卡要能原样恢复。
+
+        M35-D：开启且存在已确认 spec 时才追加可选 `spec` 键；关闭态不变。
+        """
+        snapshot = self.agent.plan_snapshot()
+        spec = self._spec_plan_summary()
+        if spec is not None:
+            snapshot["spec"] = spec
+        return snapshot
+
+    def collaboration_start(self, key: str):
+        """`POST /api/collaborations/{id}/start`：启动协作执行。
+
+        协作有自己的停止标记，主对话的「已请求中断」不该被继承 —— 否则用户
+        在对话里按过一次停止后，后续每次协作写盘都会被 fail-safe 秒拒。
+        只在会话空闲时清理，避免误清正在进行的那一轮主对话中断。
+        """
+        with self._lock:
+            if self._state == P.STATE_IDLE:
+                self._interrupt.clear()
+        if self._is_remote_workspace():
+            raise AgentError(
+                "协作执行（调度子智能体产出成果）只在本地工作区运行；"
+                "远端工作区可使用已验收成果的「应用 / 回滚」。"
+            )
+        return self.collaboration_service().start(key)
 
     def _approve(self, request: ApprovalRequest) -> str:
         """审批会合点。运行在 Agent 工作线程上，会阻塞到这个函数被唤醒。"""
         # 失效安全之一：已被请求中断
         if self._interrupt.is_set():
-            return "deny"
-
-        # 失效安全之二：没有界面连着，没人能按按钮 —— 不能干等着超时
-        if self.bus.subscriber_count == 0:
+            # 记下「为什么拒绝」：否则审计里只留一条没有原因的 deny，
+            # 事后只能靠排除法反推（协作写盘被秒拒就是这么发生的）。
             self.agent.audit.record(
-                "approval.no_ui", tool=request.tool, decision="deny"
+                "approval.interrupted", tool=request.tool, decision="deny"
             )
             return "deny"
 
+        # 审批**不依赖界面**：决定只经由 `_pending` + `resolve_approval`
+        # （HTTP `POST /api/approval`）送达，SSE 仅负责实时推送 ——
+        # 没有订阅者时 `bus.publish` 是 no-op，不影响这次等待。
+        # API 客户端从 `GET /api/state` 的 `pendingApproval` 就能拿到
+        # `approvalId`，所以「没人开界面」不等于「没人能审批」。
+        # 真没人处理时由下面的超时兜底（fail-closed）。
         approval_id = uuid.uuid4().hex[:12]
         pending = _PendingApproval(
             id=approval_id, request=request, gate=threading.Event()
         )
         with self._lock:
             self._pending[approval_id] = pending
+            # 协作执行的审批不隶属主对话 run：记下原状态，结束后原样还原。
+            # 否则空闲会话会被置成 running 后再也回不来（界面一直显示「执行中」）。
+            restore_state = self._state if self._state != P.STATE_AWAITING_APPROVAL else P.STATE_RUNNING
             self._state = P.STATE_AWAITING_APPROVAL
 
         self.bus.publish(
@@ -4801,7 +8920,7 @@ class Session:
         with self._lock:
             self._pending.pop(approval_id, None)
             if self._state == P.STATE_AWAITING_APPROVAL:
-                self._state = P.STATE_RUNNING
+                self._state = restore_state
             # 审批已了结（放行 / 拒绝 / 超时都算）→ 草稿立即作废。
             # 放在**等待返回之后**而不是 resolve 里：超时这条路径也要清，
             # 而超时根本不经过 resolve_approval。
@@ -4839,6 +8958,16 @@ class Session:
             # Agent 线程醒来后还会再作废一次（超时路径不走这里），两处都清才没有漏网。
             self._revoke_drafts(approval_id)
             pending.gate.set()
+        # M35-F：审批结果通知。只带工具名与决定，不带参数、草稿或正文。
+        try:
+            approved = decision in ("approve", "approve_all")
+            self.connector_notify(
+                "approval.decided",
+                "审批已通过" if approved else "审批已拒绝",
+                fields={"tool": pending.request.tool, "status": decision},
+            )
+        except Exception:  # noqa: BLE001 —— 通知不参与主流程
+            pass
         return True
 
     # ------------------------------------------------------- 草稿预览（P1-2）
@@ -5228,10 +9357,13 @@ class _SessionHooks(AgentHooks):
 
         不节流：与 delta 不同，计划一次只有一个版本，且每次更新都是用户
         该看到的状态跃迁（「第 2 步做完了」），攒着发只会让界面看起来卡住。
+        M35-D：开启且存在已确认 spec 时附带 spec 摘要（可选键，关闭态不变）。
         """
-        self._bus.publish(
-            P.event(P.RUN_PLAN, runId=self._run_id, steps=steps, revision=revision)
-        )
+        payload = {"runId": self._run_id, "steps": steps, "revision": revision}
+        spec = self.session._spec_plan_summary()
+        if spec is not None:
+            payload["spec"] = spec
+        self._bus.publish(P.event(P.RUN_PLAN, **payload))
 
     def on_context(self, stats: dict[str, Any]) -> None:
         """上下文用量（P2-17）：每轮**裁剪之后**转发一次。

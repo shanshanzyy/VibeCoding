@@ -1,0 +1,14 @@
+# 主动运维（节点排水 / 集群升级）时至少留一个实例可用：
+# 配合 Deployment 的 maxUnavailable: 0，滚动更新不会出现整段不可用。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vibe-governance
+  namespace: vibe-governance
+  labels:
+    app.kubernetes.io/name: vibe-governance
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibe-governance

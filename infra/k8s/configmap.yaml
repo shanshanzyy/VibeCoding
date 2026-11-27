@@ -1,0 +1,23 @@
+# 非敏感配置。敏感项（JWT_SECRET / DB DSN / 上游密钥引用）一律走 Secret，
+# 由 examples/secret.example.yaml 说明如何生成，绝不写进 ConfigMap。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vibe-governance
+  namespace: vibe-governance
+  labels:
+    app.kubernetes.io/name: vibe-governance
+data:
+  # 监听非回环地址必须置 1（服务端会在启动时校验，不满足直接拒绝启动）。
+  VIBE_SRV_HOST: "0.0.0.0"
+  VIBE_SRV_PORT: "8787"
+  VIBE_SRV_REQUIRE_TLS: "1"
+  VIBE_SRV_TRUST_FORWARDED_FOR: "1"
+  # 多实例三硬门槛之一：共享 PG + 统一 JWT_SECRET + TLS。
+  # 置 1 后服务端启动时会校验 DB 与 JWT_SECRET，缺失即失败（不会静默跑成单实例）。
+  VIBE_SRV_MULTI_INSTANCE: "1"
+  # 容器内可写目录只有 emptyDir 挂载点；jwt.key 仅单实例形态会用到。
+  VIBE_SRV_DATA_DIR: "/var/lib/vibe-governance"
+  VIBE_SRV_JWT_ISSUER: "vibe-governance"
+  VIBE_SRV_JWT_AUDIENCE: "vibe-agent"
+  PYTHONUNBUFFERED: "1"

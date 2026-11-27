@@ -635,6 +635,113 @@ class PostgresStore(Store):
             > 0
         )
 
+    # ============================================================== 任务下发
+    _TASK_COLS = (
+        "id, device_id, created_by, prompt, state, created_at, claimed_at,"
+        " finished_at, summary, error, cancelled_at, ttl_seconds"
+    )
+
+    def insert_task(
+        self,
+        task_id: str,
+        *,
+        device_id: str,
+        created_by: str,
+        prompt: str,
+        ttl_seconds: int,
+        now: int,
+    ) -> Row:
+        with self.tx() as conn:
+            conn.exec_params(
+                "INSERT INTO client_tasks (id, device_id, created_by, prompt, state,"
+                " created_at, ttl_seconds) VALUES ($1,$2,$3,$4,'pending',$5,$6)",
+                (task_id, device_id, created_by, prompt, now, ttl_seconds),
+            )
+        return self.get_task(task_id) or {}
+
+    def get_task(self, task_id: str) -> Row | None:
+        return self._one(
+            "SELECT " + self._TASK_COLS + " FROM client_tasks WHERE id = $1",
+            (task_id,),
+        )
+
+    def list_tasks(
+        self,
+        *,
+        device_id: str = "",
+        created_by: str = "",
+        state: str = "",
+        limit: int = 100,
+    ) -> list[Row]:
+        params: list[object] = []
+        where: list[str] = []
+        if device_id:
+            params.append(device_id)
+            where.append(f"device_id = ${len(params)}")
+        if created_by:
+            params.append(created_by)
+            where.append(f"created_by = ${len(params)}")
+        if state:
+            params.append(state)
+            where.append(f"state = ${len(params)}")
+        sql = "SELECT " + self._TASK_COLS + " FROM client_tasks"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        params.append(limit)
+        sql += f" ORDER BY created_at DESC LIMIT ${len(params)}"
+        return self._all(sql, tuple(params))
+
+    def claim_task(self, device_id: str, now: int) -> Row | None:
+        """一条语句完成「选中 + 置为 claimed」，多实例下也不会重复领取。"""
+        with self.tx() as conn:
+            result = conn.exec_params(
+                "UPDATE client_tasks SET state = 'claimed', claimed_at = $1"
+                " WHERE id = ("
+                "   SELECT id FROM client_tasks"
+                "   WHERE device_id = $2 AND state = 'pending'"
+                "     AND created_at + ttl_seconds > $1"
+                "   ORDER BY created_at ASC LIMIT 1"
+                " ) AND state = 'pending'"
+                " RETURNING " + self._TASK_COLS,
+                (now, device_id),
+            )
+        return result.rows[0] if result.rows else None
+
+    def finish_task(
+        self, task_id: str, *, state: str, summary: str, error: str, now: int
+    ) -> bool:
+        return (
+            self._run(
+                "UPDATE client_tasks SET state = $1, summary = $2, error = $3,"
+                " finished_at = CASE WHEN $1 IN ('succeeded','failed') THEN $4"
+                " ELSE finished_at END"
+                " WHERE id = $5 AND ("
+                "   ($1 = 'running' AND state = 'claimed')"
+                "   OR ($1 IN ('succeeded','failed') AND state IN ('claimed','running'))"
+                " )",
+                (state, summary, error, now, task_id),
+            )
+            > 0
+        )
+
+    def cancel_task(self, task_id: str, now: int) -> bool:
+        return (
+            self._run(
+                "UPDATE client_tasks SET state = 'cancelled', cancelled_at = $1,"
+                " finished_at = $1 WHERE id = $2 AND state IN ('pending','claimed')",
+                (now, task_id),
+            )
+            > 0
+        )
+
+    def expire_tasks(self, now: int) -> int:
+        return self._run(
+            "UPDATE client_tasks SET state = 'expired', finished_at = $1"
+            " WHERE state IN ('pending','claimed','running')"
+            "   AND created_at + ttl_seconds <= $1",
+            (now,),
+        )
+
     def revoke_access_jti(self, jti: str, expires_at: int, now: int) -> None:
         with self.tx() as conn:
             conn.exec_params(
@@ -1022,8 +1129,11 @@ class PostgresStore(Store):
             clauses.append(f"ts >= ${len(params)}")
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         return self._all(
-            f"SELECT event_type, COUNT(*) AS n, COUNT(*) AS events, MAX(ts) AS last_ts"
-            f" FROM audit_events{where} GROUP BY event_type ORDER BY n DESC",
+            "SELECT event_type, COUNT(*) AS n, COUNT(*) AS events, MAX(ts) AS last_ts,"
+            " COALESCE(SUM(CASE WHEN event_type = 'review.run'"
+            "  THEN COALESCE(NULLIF(COALESCE(payload, '{}')::jsonb->>'severity_high', '')::int, 0)"
+            "  ELSE 0 END), 0) AS severity_high"
+            " FROM audit_events" + where + " GROUP BY event_type ORDER BY n DESC",
             tuple(params),
         )
 

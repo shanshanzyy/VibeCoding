@@ -1,0 +1,29 @@
+# TLS 由 Ingress 终止：REQUIRE_TLS=1 只要求反代带上 X-Forwarded-Proto: https，
+# 因此 Ingress 侧的 TLS 必须是真的（不是只开 80 端口再自称 https）。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vibe-governance
+  namespace: vibe-governance
+  labels:
+    app.kubernetes.io/name: vibe-governance
+  annotations:
+    # 审计批量上报与策略下发都是小 JSON；2m 足够，也顺手挡住误传大包。
+    nginx.ingress.kubernetes.io/proxy-body-size: "2m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - vibe-governance.corp.example
+      secretName: vibe-governance-tls
+  rules:
+    - host: vibe-governance.corp.example
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vibe-governance
+                port:
+                  number: 8787
