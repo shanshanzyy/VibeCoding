@@ -1920,11 +1920,14 @@
       </div>
 
       <label class="ws-label" for="set-model">模型名</label>
-      <div class="set-row">
+      <div class="set-row model-pick-wrap">
         <input class="ws-input" id="set-model" type="text" list="set-model-list"
                spellcheck="false" autocomplete="off" placeholder="例如 qwen2.5-coder:7b">
+        <button type="button" class="ws-pick" id="btn-set-models-pick"
+                title="从端点可用模型中选择（不按名称过滤）">▾</button>
         <button type="button" class="ws-pick" id="btn-set-models"
                 title="从接入地址拉取可用模型（即服务可达性）">刷新列表</button>
+        <div class="model-picklist" id="set-model-picklist" hidden></div>
       </div>
       <datalist id="set-model-list"></datalist>
 

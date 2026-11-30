@@ -43,3 +43,9 @@ Thumbs.db
 # 本地生成产物（体量大，不入库）
 outputs/
 _doc_work/
+
+# 办公子项目（AI办公）本地运行产物：.venv / dist / __pycache__ 已由上面的规则覆盖
+AI办公/office-sidecar/test_scan_out_ocr/
+# 本地测试素材（体积大，仅本机调试用）
+AI办公/office-sidecar/test_scan.pdf
+AI办公/office-sidecar/test_meeting.wav

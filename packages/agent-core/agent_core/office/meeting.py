@@ -19,7 +19,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-_DEFAULT_SIDECAR_DIR = Path(r"f:\AI办公\office-sidecar")
+from .paths import ai_root
+
+_DEFAULT_SIDECAR_DIR = ai_root() / "office-sidecar"
 
 _AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".wma"}
 _MAX_AUDIO_BYTES = 200 * 1024 * 1024  # 200MB

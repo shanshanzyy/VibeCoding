@@ -21,7 +21,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_SIDECAR_DIR = Path(r"f:\AI办公\office-sidecar")
+from .paths import ai_root
+
+_DEFAULT_SIDECAR_DIR = ai_root() / "office-sidecar"
 
 _INPUT_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 _MAX_INPUT_BYTES = 50 * 1024 * 1024

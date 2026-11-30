@@ -197,6 +197,23 @@ pre, code, kbd { font-family: var(--mono); }
 .pf-review { margin-top: 14px; border-top: 1px solid var(--border, #333); padding-top: 10px; }
 .pf-review .pf-list { max-height: 320px; overflow-y: auto; }
 .pf-review-stat { font-size: 11px; opacity: .6; margin-left: 8px; font-weight: 400; }
+
+/* 端点模型全量弹层：不像 datalist 那样按已输入前缀过滤，点击即回填模型名 */
+.model-pick-wrap { position: relative; }
+.model-picklist {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 60;
+  min-width: 280px; max-width: 100%; max-height: 240px; overflow-y: auto;
+  background: var(--panel, #1e1e1e); border: 1px solid var(--border, #333);
+  border-radius: 6px; padding: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+}
+.model-pick-item {
+  display: block; width: 100%; text-align: left;
+  background: none; border: 0; color: var(--fg, #ddd);
+  font: inherit; font-size: 12px; padding: 6px 10px;
+  border-radius: 4px; cursor: pointer;
+}
+.model-pick-item:hover { background: var(--hover, #2a2a2a); }
+.model-pick-item.is-active { color: var(--accent, #4c8dff); font-weight: 600; }
 .mt-live-line { display: flex; gap: 8px; }
 .mt-live-ts { color: var(--fg-dim); font-variant-numeric: tabular-nums; flex: none; }
 .mt-live-partial .mt-live-text { color: var(--accent, #58a6ff); }

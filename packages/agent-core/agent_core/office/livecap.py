@@ -18,7 +18,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_SIDECAR_DIR = Path(r"f:\AI办公\office-sidecar")
+from .paths import ai_root
+
+_DEFAULT_SIDECAR_DIR = ai_root() / "office-sidecar"
 
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _LOCK = threading.Lock()

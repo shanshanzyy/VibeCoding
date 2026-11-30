@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .paths import ai_root
+
 # --------------------------------------------------------------------- 异步任务注册表
 # 进程内任务表：单实例演示场景足够；重启即失，历史项目仍可从磁盘 list_projects 找回。
 _TASKS: dict[str, dict[str, Any]] = {}
@@ -151,8 +153,8 @@ def start_generate_task(
     th.start()
     return task_id
 
-# ppt-master skill 根目录（环境变量注入，默认 f:\AI办公\ppt-master-main\skills\ppt-master）
-_DEFAULT_SKILL_DIR = Path(r"f:\AI办公\ppt-master-main\skills\ppt-master")
+# ppt-master skill 根目录（环境变量注入，默认 <仓库>/AI办公/ppt-master-main/skills/ppt-master）
+_DEFAULT_SKILL_DIR = ai_root() / "ppt-master-main" / "skills" / "ppt-master"
 
 
 def _skill_dir() -> Path:

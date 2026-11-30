@@ -15873,7 +15873,11 @@ function applyProviderPreset(name) {
   setMsg(PRESET_HINTS[name] || '');
 }
 
+/* 端点返回的全部模型名：datalist 会按已输入前缀过滤，「看全量」要靠这个弹层 */
+let SET_ENDPOINT_MODELS = [];
+
 function fillModelList(models) {
+  SET_ENDPOINT_MODELS = Array.isArray(models) ? models : [];
   const list = $('set-model-list');
   list.replaceChildren(
     ...(models || []).map((name) => {
@@ -15882,6 +15886,34 @@ function fillModelList(models) {
       return opt;
     })
   );
+}
+
+function renderModelPickList() {
+  const box = $('set-model-picklist');
+  if (!box) return;
+  if (!SET_ENDPOINT_MODELS.length) {
+    box.replaceChildren(el('div', 'set-note', '端点尚未返回模型。点「刷新列表」拉取。'));
+    return;
+  }
+  const current = $('set-model').value;
+  box.replaceChildren(...SET_ENDPOINT_MODELS.map((name) => {
+    const b = el('button', 'model-pick-item', name);
+    b.type = 'button';
+    if (name === current) b.classList.add('is-active');
+    b.addEventListener('click', () => {
+      $('set-model').value = name;
+      toggleModelPickList(false);
+    });
+    return b;
+  }));
+}
+
+function toggleModelPickList(show) {
+  const box = $('set-model-picklist');
+  if (!box) return;
+  const open = show === undefined ? box.hidden : show;
+  if (open) renderModelPickList();
+  box.hidden = !open;
 }
 
 async function openSettingsModal(section) {
@@ -15906,6 +15938,9 @@ async function openSettingsModal(section) {
       ? `留空保持不变（当前 ${info.apiKeyMasked}）`
       : '留空保持不变';
     renderProfiles(info.modelProfiles || []);
+    // 静默拉一次当前配置端点的模型清单：打开设置即可在下拉里选，不必先点「刷新列表」。
+    toggleModelPickList(false);
+    api.get('/api/models').then((r) => fillModelList(r.models)).catch(() => {});
     $('set-workspace').value = '';
     $('set-workspace').placeholder = info.workspace
       ? `留空保持不变（当前 ${info.workspace}）`
@@ -17249,6 +17284,12 @@ function bind() {
     if (ev.key === 'Enter') { ev.preventDefault(); saveCurrentProfile(); }
   });
   $('btn-set-models').addEventListener('click', refreshModelList);
+  // 模型全量弹层：▾ 开合；点弹层外任意处收起
+  $('btn-set-models-pick')?.addEventListener('click', () => toggleModelPickList());
+  document.addEventListener('click', (ev) => {
+    const box = $('set-model-picklist');
+    if (box && !box.hidden && !ev.target.closest('.model-pick-wrap')) toggleModelPickList(false);
+  });
   $('btn-set-ws-pick').addEventListener('click', pickSettingsWorkspace);
   $('btn-set-restart').addEventListener('click', saveInterpreterAndRestart);
   // 服务商预设：事件委托（浮层里是动态按钮组，逐个绑会随 DOM 变化失效）

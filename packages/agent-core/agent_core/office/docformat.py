@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_WFP_DIR = Path(r"f:\AI办公\Word-Formatter-Pro\skills\doc-format\scripts")
+from .paths import ai_root
+
+_DEFAULT_WFP_DIR = ai_root() / "Word-Formatter-Pro" / "skills" / "doc-format" / "scripts"
 
 _INPUT_EXTS = {".doc", ".docx", ".wps", ".txt", ".md"}
 _MAX_INPUT_BYTES = 20 * 1024 * 1024
